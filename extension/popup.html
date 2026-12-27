@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flux</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="head">
+        <div class="brand">
+          <div class="mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none">
+              <path
+                d="M7 5.5h10.5M7 12h7.5M7 5.5v13"
+                stroke="#fff"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
+          <span class="name">Flux</span>
+        </div>
+        <span id="statusPill" class="pill pill-checking">
+          <span class="dot"></span>
+          <span id="statusText">Checking…</span>
+        </span>
+      </header>
+
+      <div class="card">
+        <label class="toggle-row">
+          <div>
+            <div class="t-title">Auto-catch downloads</div>
+            <div class="t-sub">Hand Chrome file downloads to Flux</div>
+          </div>
+          <input id="autoIntercept" type="checkbox" checked />
+          <span class="switch" aria-hidden="true"></span>
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="toggle-row">
+          <div>
+            <div class="t-title">Video download button</div>
+            <div class="t-sub">Show button on direct HTML5 videos</div>
+          </div>
+          <input id="videoButton" type="checkbox" checked />
+          <span class="switch" aria-hidden="true"></span>
+        </label>
+      </div>
+
+      <form id="quickForm" class="quick-form">
+        <input
+          id="urlInput"
+          type="url"
+          placeholder="Paste direct link to send…"
+          autocomplete="off"
+        />
+        <button type="submit" class="send-btn">Send</button>
+      </form>
+      <div id="feedback" class="feedback" role="status"></div>
+
+      <p class="hint">
+        Tip: Right-click any link or video and choose <strong>Download with Flux</strong>.
+      </p>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

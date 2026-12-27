@@ -1,0 +1,102 @@
+name: Release
+
+# Push a version tag (e.g. v0.1.0) to build the Windows installer +
+# portable zip and publish them as a GitHub Release.
+# workflow_dispatch runs the same build without publishing a release
+# (artifacts only), which is handy for testing the pipeline.
+#
+# NEXT STEP (auto-update): add the Tauri updater plugin, generate a
+# signing keypair, store the private key in repo secrets
+# (TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PASSWORD),
+# and attach the updater manifest (latest.json) + .sig files here.
+# Flux must ask the user before installing and never auto-close
+# during an active download.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Download aria2 sidecar (official 1.37.0 win64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+          Invoke-WebRequest -Uri $url -OutFile aria2.zip
+          Expand-Archive -Path aria2.zip -DestinationPath aria2-extracted
+          $aria2c = Get-ChildItem -Path aria2-extracted -Recurse -Filter aria2c.exe | Select-Object -First 1
+          if (-not $aria2c) { throw "aria2c.exe not found in aria2 release zip" }
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item $aria2c.FullName src-tauri/binaries/aria2c-x86_64-pc-windows-msvc.exe
+          Copy-Item $aria2c.FullName aria2c.exe
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npm run typecheck
+
+      - name: Build Tauri app (NSIS installer)
+        run: npx tauri build --bundles nsis
+
+      - name: Assemble portable zip & browser extension zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable/Flux | Out-Null
+          $exe = Join-Path src-tauri/target/release "flux.exe"
+          if (-not (Test-Path $exe)) {
+            $exe = (Get-ChildItem -Path src-tauri/target/release -Filter *.exe |
+              Where-Object { $_.Name -notmatch 'aria2c' } | Select-Object -First 1).FullName
+          }
+          if (-not $exe -or -not (Test-Path $exe)) { throw "Flux executable not found in target/release" }
+          Copy-Item $exe portable/Flux/Flux.exe
+          Copy-Item aria2c.exe portable/Flux/aria2c.exe
+          Copy-Item src-tauri/icons/icon.ico portable/Flux/Flux.ico
+          Copy-Item -Recurse extension portable/Flux/extension
+          Compress-Archive -Path portable/Flux -DestinationPath flux-portable-windows-x64.zip
+          Compress-Archive -Path extension -DestinationPath flux-chrome-extension.zip
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            flux-portable-windows-x64.zip
+            flux-chrome-extension.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            flux-portable-windows-x64.zip
+            flux-chrome-extension.zip

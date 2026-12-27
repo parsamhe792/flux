@@ -1,0 +1,38 @@
+# Node / Vite
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# aria2 sidecar binaries (download separately, see README) and session files
+src-tauri/binaries/aria2c-*
+*.aria2
+aria2.session
+settings.json
+
+# Release artifacts / local packages
+*.zip
+*.exe
+/Flux.ico
+/README-TEST.txt
+!src-tauri/icons/*.ico
+portable/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

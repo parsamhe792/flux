@@ -1,0 +1,31 @@
+[package]
+name = "flux"
+version = "0.1.0"
+description = "Flux — a simple, Mac-like download manager for Windows"
+authors = ["Parsa Mahdizadeh"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix prevents a name clash with the binary on Windows.
+name = "flux_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Cryptographically secure random bytes for the per-launch aria2 RPC secret.
+getrandom = "0.2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
