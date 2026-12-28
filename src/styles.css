@@ -1431,6 +1431,64 @@ kbd {
 }
 
 /* Guided 3-step Browser Extension Modal */
+.add-modal {
+  width: min(440px, 100%);
+  text-align: left;
+}
+.add-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.add-modal-meta {
+  flex: 1;
+  min-width: 0;
+}
+.add-modal-meta h2 {
+  margin: 0 0 2px;
+  font-size: 16px;
+}
+.add-modal-file {
+  font-size: 13px;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.add-modal-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  margin-bottom: 18px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid var(--border-soft);
+}
+.add-modal-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.add-modal-lbl {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.add-modal-val {
+  font-size: 12px;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mood-light .add-modal-box {
+  background: rgba(255, 255, 255, 0.65);
+  border-color: rgba(255, 255, 255, 0.88);
+}
+
 .ext-modal {
   width: min(470px, 100%);
   text-align: left;

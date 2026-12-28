@@ -264,8 +264,11 @@ export class Aria2Client {
     };
   }
 
-  addUri(uri: string, dir?: string): Promise<string> {
-    const options: Record<string, string> = { ...SEGMENT_OPTIONS };
+  addUri(uri: string, dir?: string, paused = false): Promise<string> {
+    const options: Record<string, string> = {
+      ...SEGMENT_OPTIONS,
+      pause: paused ? "true" : "false",
+    };
     if (dir && dir.trim()) {
       options.dir = dir.trim();
     }
@@ -276,6 +279,11 @@ export class Aria2Client {
       options.out = name;
     }
     return this.call<string>("aria2.addUri", [[uri], options]);
+  }
+
+  /** Immediately flush aria2.session to disk so queued/paused items persist. */
+  saveSession(): Promise<string> {
+    return this.call<string>("aria2.saveSession");
   }
 
   /**

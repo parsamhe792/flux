@@ -45,7 +45,7 @@ const THEME_STORAGE_KEY = "flux.themeMood";
 const SEEN_RELEASE_KEY = "flux.seenReleaseTag";
 const EXT_DISMISSED_KEY = "flux.extHintDismissed";
 const EXT_CONNECTED_BEFORE_KEY = "flux.extEverConnected";
-const CURRENT_VERSION = "0.1.1";
+const CURRENT_VERSION = "0.1.2";
 const RELEASES_API_URL =
   "https://api.github.com/repos/parsamhe792/flux/releases?per_page=4";
 const RELEASES_PAGE_URL = "https://github.com/parsamhe792/flux/releases";
@@ -60,6 +60,25 @@ interface ReleaseNote {
   setupSha256?: string;
 }
 
+interface PersistedHistoryItem {
+  gid: string;
+  status: DownloadStatus;
+  fileName: string;
+  filePath: string;
+  uri: string;
+  dir: string;
+  totalLength: number;
+  completedLength: number;
+  errorMessage?: string | null;
+  finishedAt?: number;
+}
+
+interface PendingAdd {
+  url: string;
+  fileName: string;
+  targetDir: string;
+}
+
 function extractSetupSha256(body: string): string | undefined {
   const m = body.match(/Flux-Setup\.exe\s+SHA256:\s*`?([a-fA-F0-9]{64})`?/i);
   return m ? m[1].toLowerCase() : undefined;
@@ -67,11 +86,11 @@ function extractSetupSha256(body: string): string | undefined {
 
 const BUILTIN_RELEASE: ReleaseNote = {
   tag: `v${CURRENT_VERSION}`,
-  name: "Flux v0.1.1",
+  name: "Flux v0.1.2",
   body: [
-    "• Fixed 'Show in folder' on Windows so it opens the exact folder and selects the file",
-    "• Auto-sort downloads into subfolders by type (Video, Compressed, Programs, Music, Documents, Images) with a toggle",
-    "• 1-click SHA256-verified in-app updates & Chrome/Edge/Brave extension integration",
+    "• Persistent download history — completed & saved downloads now stay in Flux after closing and reopening",
+    "• New 'Download Now' / 'Download Later' popup when pasting or adding links",
+    "• Fixed 'Show in folder' & automatic category subfolders (Video, Compressed, Programs, Music, Documents, Images)",
   ].join("\n"),
   url: RELEASES_PAGE_URL,
   date: "Current version",
@@ -522,10 +541,12 @@ const INITIAL_DEMO: DownloadItem[] = [
 export default function App() {
   const [engine, setEngine] = useState<EngineInfo | null>(null);
   const [items, setItems] = useState<DownloadItem[]>([]);
+  const [historyItems, setHistoryItems] = useState<DownloadItem[]>([]);
   const [stat, setStat] = useState<GlobalStat | null>(null);
   const [rpcError, setRpcError] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
+  const [pendingAdd, setPendingAdd] = useState<PendingAdd | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [cancelTarget, setCancelTarget] = useState<DownloadItem | null>(null);
@@ -581,6 +602,7 @@ export default function App() {
   const limitAppliedForEngineRef = useRef(false);
   const safeButtonRef = useRef<HTMLButtonElement | null>(null);
   const closeSafeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addNowButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const demo = engine?.mode === "demo";
 
@@ -625,6 +647,34 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  const loadHistory = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      const list = await invoke<PersistedHistoryItem[]>("get_download_history");
+      setHistoryItems(
+        list.map((h) => ({
+          gid: h.gid,
+          status: h.status,
+          fileName: h.fileName,
+          filePath: h.filePath,
+          uri: h.uri,
+          dir: h.dir,
+          totalLength: h.totalLength,
+          completedLength: h.completedLength,
+          downloadSpeed: 0,
+          connections: 0,
+          errorMessage: h.errorMessage || undefined,
+        })),
+      );
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -800,6 +850,36 @@ export default function App() {
     };
   }, [limitMenuOpen]);
 
+  const promptNewDownload = useCallback(
+    async (rawUrl: string) => {
+      const value = rawUrl.trim();
+      let parsed: URL;
+      try {
+        parsed = new URL(value);
+      } catch {
+        setFormError("That link is not valid.");
+        return;
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        setFormError("Only direct HTTP or HTTPS links are supported.");
+        return;
+      }
+      setFormError(null);
+      let targetDir = downloadDir || "Downloads";
+      if (isTauri()) {
+        targetDir = await invoke<string>("resolve_download_dir_for_url", {
+          url: value,
+        }).catch(() => downloadDir || "Downloads");
+      }
+      setPendingAdd({
+        url: value,
+        fileName: fileNameFromUri(value),
+        targetDir,
+      });
+    },
+    [downloadDir],
+  );
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -821,7 +901,7 @@ export default function App() {
         e.preventDefault();
         setUrl(text);
         setFormError(null);
-        urlInputRef.current?.focus();
+        void promptNewDownload(text);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -830,7 +910,7 @@ export default function App() {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("paste", onPaste);
     };
-  }, []);
+  }, [promptNewDownload]);
 
   const refresh = useCallback(async () => {
     const client = clientRef.current;
@@ -890,6 +970,21 @@ export default function App() {
   useEffect(() => {
     if (closePrompt) closeSafeButtonRef.current?.focus();
   }, [closePrompt]);
+  useEffect(() => {
+    if (pendingAdd) addNowButtonRef.current?.focus();
+  }, [pendingAdd]);
+
+  // Merge live aria2 items with persisted history so completed downloads
+  // remain in the list even after closing and reopening Flux.
+  const allItems = useMemo(() => {
+    if (demo || historyItems.length === 0) return items;
+    const seenGids = new Set(items.map((it) => it.gid));
+    const seenPaths = new Set(items.map((it) => it.filePath).filter(Boolean));
+    const extras = historyItems.filter(
+      (h) => !seenGids.has(h.gid) && (!h.filePath || !seenPaths.has(h.filePath)),
+    );
+    return [...items, ...extras];
+  }, [demo, items, historyItems]);
 
   const hasActiveDownloads = items.some(
     (i) => i.status === "active" || i.status === "waiting",
@@ -912,8 +1007,12 @@ export default function App() {
     if (!isTauri()) return;
     const unlisteners: Promise<() => void>[] = [
       listen("flux://close-requested", () => setClosePrompt(true)),
-      listen("flux://window-shown", () => void refresh()),
+      listen("flux://window-shown", () => {
+        void refresh();
+        void loadHistory();
+      }),
       listen("flux://download-added", () => void refresh()),
+      listen("flux://history-updated", () => void loadHistory()),
       listen("flux://extension-connected", () => {
         setExtConnected(true);
         setExtEverConnected(true);
@@ -929,7 +1028,7 @@ export default function App() {
     return () => {
       for (const p of unlisteners) void p.then((unlisten) => unlisten());
     };
-  }, [refresh]);
+  }, [refresh, loadHistory]);
 
   const totalSpeed = demo
     ? items
@@ -951,23 +1050,23 @@ export default function App() {
 
   const counts = useMemo(() => {
     const c: Record<Filter, number> = {
-      all: items.length,
+      all: allItems.length,
       active: 0,
       paused: 0,
       complete: 0,
       error: 0,
     };
-    for (const it of items) {
+    for (const it of allItems) {
       if (it.status === "active" || it.status === "waiting") c.active += 1;
       else if (it.status === "paused") c.paused += 1;
       else if (it.status === "complete") c.complete += 1;
       else c.error += 1;
     }
     return c;
-  }, [items]);
+  }, [allItems]);
 
   const visible = useMemo(() => {
-    return items.filter((it) => {
+    return allItems.filter((it) => {
       if (search && !it.fileName.toLowerCase().includes(search.toLowerCase()))
         return false;
       switch (filter) {
@@ -983,7 +1082,7 @@ export default function App() {
           return true;
       }
     });
-  }, [items, search, filter]);
+  }, [allItems, search, filter]);
 
   function copyExtText(kind: "url" | "path", text: string) {
     void navigator.clipboard
@@ -1084,32 +1183,28 @@ export default function App() {
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
-    const value = url.trim();
-    let parsed: URL;
-    try {
-      parsed = new URL(value);
-    } catch {
-      setFormError("That link is not valid.");
-      return;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      setFormError("Only direct HTTP or HTTPS links are supported.");
-      return;
-    }
-    setFormError(null);
+    await promptNewDownload(url);
+  }
+
+  async function confirmPendingAdd(paused: boolean) {
+    const target = pendingAdd;
+    setPendingAdd(null);
+    if (!target) return;
     if (demo) {
-      setItems((prev) => [demoItem(value), ...prev]);
+      setItems((prev) => [
+        demoItem(target.url, {
+          status: paused ? "paused" : "active",
+          downloadSpeed: paused ? 0 : 3.4 * MB,
+          connections: paused ? 0 : 8,
+        }),
+        ...prev,
+      ]);
       setUrl("");
       return;
     }
     try {
-      let targetDir: string | undefined;
-      if (isTauri()) {
-        targetDir = await invoke<string>("resolve_download_dir_for_url", {
-          url: value,
-        }).catch(() => undefined);
-      }
-      await clientRef.current?.addUri(value, targetDir);
+      await clientRef.current?.addUri(target.url, target.targetDir, paused);
+      await clientRef.current?.saveSession().catch(() => {});
       setUrl("");
       await refresh();
     } catch (err) {
@@ -1196,7 +1291,13 @@ export default function App() {
       setItems((prev) => prev.filter((it) => it.gid !== item.gid));
       return;
     }
-    void act((c) => c.removeDownloadResult(item.gid), item.gid);
+    setHistoryItems((prev) => prev.filter((it) => it.gid !== item.gid));
+    if (isTauri()) {
+      void invoke("remove_history_item", { gid: item.gid }).catch(() => {});
+    }
+    void act(async (c) => {
+      await c.removeDownloadResult(item.gid).catch(() => {});
+    }, item.gid);
   }
 
   function retry(item: DownloadItem) {
@@ -1211,6 +1312,10 @@ export default function App() {
       );
       return;
     }
+    setHistoryItems((prev) => prev.filter((it) => it.gid !== item.gid));
+    if (isTauri()) {
+      void invoke("remove_history_item", { gid: item.gid }).catch(() => {});
+    }
     void act(async (c) => {
       let targetDir: string | undefined;
       if (isTauri()) {
@@ -1218,7 +1323,8 @@ export default function App() {
           url: item.uri,
         }).catch(() => undefined);
       }
-      await c.addUri(item.uri, targetDir);
+      await c.addUri(item.uri, targetDir, false);
+      await c.saveSession().catch(() => {});
       await c.removeDownloadResult(item.gid).catch(() => {});
     }, item.gid);
   }
@@ -2027,6 +2133,66 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {pendingAdd && (
+        <div
+          className="overlay"
+          onClick={() => setPendingAdd(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setPendingAdd(null);
+          }}
+        >
+          <div
+            className="modal add-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="New download options"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="add-modal-head">
+              <div className="cat-tile">
+                <CategoryGlyph category={categoryOf(pendingAdd.fileName)} />
+              </div>
+              <div className="add-modal-meta">
+                <h2>Add download</h2>
+                <div className="add-modal-file" title={pendingAdd.fileName}>
+                  {pendingAdd.fileName}
+                </div>
+              </div>
+            </div>
+            <div className="add-modal-box">
+              <div className="add-modal-row">
+                <span className="add-modal-lbl">Save to</span>
+                <span className="add-modal-val" title={pendingAdd.targetDir}>
+                  {pendingAdd.targetDir}
+                </span>
+              </div>
+              <div className="add-modal-row">
+                <span className="add-modal-lbl">Link</span>
+                <span className="add-modal-val" title={pendingAdd.url}>
+                  {pendingAdd.url}
+                </span>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <button
+                ref={addNowButtonRef}
+                type="button"
+                className="primary"
+                onClick={() => void confirmPendingAdd(false)}
+              >
+                Download Now
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmPendingAdd(true)}
+              >
+                Download Later
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {extModalOpen && (
         <div

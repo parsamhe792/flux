@@ -5,6 +5,7 @@ const downloadsList = document.getElementById("downloadsList");
 const autoIntercept = document.getElementById("autoIntercept");
 const videoButton = document.getElementById("videoButton");
 const quickForm = document.getElementById("quickForm");
+const laterBtn = document.getElementById("laterBtn");
 const urlInput = document.getElementById("urlInput");
 const feedback = document.getElementById("feedback");
 
@@ -173,26 +174,34 @@ function refreshList() {
   });
 }
 
-quickForm.addEventListener("submit", (e) => {
-  e.preventDefault();
+function submitQuickUrl(paused) {
   const url = urlInput.value.trim();
   if (!/^https?:\/\//i.test(url)) {
     setFeedback("Enter a valid HTTP or HTTPS link.", true);
     return;
   }
-  setFeedback("Starting in Flux…");
+  setFeedback(paused ? "Saving for later…" : "Starting in Flux…");
   chrome.runtime.sendMessage(
-    { type: "DOWNLOAD_URL", url, showWindow: false },
+    { type: "DOWNLOAD_URL", url, showWindow: false, paused },
     (res) => {
       if (chrome.runtime.lastError || !res?.ok) {
-        setFeedback(res?.error || "Could not start download.", true);
+        setFeedback(res?.error || "Could not add download.", true);
       } else {
-        setFeedback("Download started ✓");
+        setFeedback(paused ? "Saved to Paused list ✓" : "Download started ✓");
         urlInput.value = "";
         refreshList();
       }
     },
   );
+}
+
+quickForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  submitQuickUrl(false);
+});
+
+laterBtn.addEventListener("click", () => {
+  submitQuickUrl(true);
 });
 
 refreshList();

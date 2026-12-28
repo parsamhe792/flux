@@ -179,7 +179,7 @@ async function runFluxAction({ command, gid, path, autoWake = false }) {
   return { ok: false, error: native?.error || res?.data?.error || "Flux is offline" };
 }
 
-async function sendToFlux({ url, filename, referer, showWindow = false }) {
+async function sendToFlux({ url, filename, referer, showWindow = false, paused = false }) {
   if (!isHttpUrl(url)) {
     return { ok: false, error: "Only direct HTTP/HTTPS links are supported." };
   }
@@ -191,6 +191,7 @@ async function sendToFlux({ url, filename, referer, showWindow = false }) {
     userAgent: navigator.userAgent,
     cookies: cookies || undefined,
     showWindow,
+    paused,
   };
 
   // Fast path: Flux is already open and reachable on 127.0.0.1:46890.
@@ -251,6 +252,11 @@ function setupContextMenus() {
       title: "Download with Flux",
       contexts: ["link", "video", "audio", "image"],
     });
+    chrome.contextMenus.create({
+      id: "flux-download-later",
+      title: "Add to Flux (Download Later)",
+      contexts: ["link", "video", "audio", "image"],
+    });
   });
 }
 
@@ -277,16 +283,20 @@ chrome.tabs?.onActivated?.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== "flux-download") return;
+  if (info.menuItemId !== "flux-download" && info.menuItemId !== "flux-download-later") {
+    return;
+  }
   const targetUrl = info.linkUrl || info.srcUrl;
   if (!isHttpUrl(targetUrl)) {
     notify("Flux", "That link is not a direct HTTP/HTTPS download.");
     return;
   }
+  const paused = info.menuItemId === "flux-download-later";
   const result = await sendToFlux({
     url: targetUrl,
     referer: info.pageUrl || tab?.url || "",
     showWindow: false,
+    paused,
   });
   if (!result.ok) {
     notify("Flux — Could not start", result.error);
@@ -360,6 +370,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       filename: msg.filename,
       referer: msg.referer || sender?.tab?.url || "",
       showWindow: Boolean(msg.showWindow),
+      paused: Boolean(msg.paused),
     }).then(sendResponse);
     return true;
   }

@@ -524,6 +524,160 @@ fn normalize_win_path(p: &PathBuf) -> String {
     }
 }
 
+/// Persisted completed/failed download history lives in `history.json` in
+/// app-data because aria2's `--save-session` only keeps incomplete downloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryItem {
+    gid: String,
+    status: String,
+    file_name: String,
+    file_path: String,
+    uri: String,
+    dir: String,
+    total_length: u64,
+    completed_length: u64,
+    #[serde(default)]
+    error_message: Option<String>,
+    #[serde(default)]
+    finished_at: u64,
+}
+
+const MAX_HISTORY_ITEMS: usize = 200;
+
+fn history_file(app: &tauri::AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from(".flux-data"))
+        .join("history.json")
+}
+
+fn read_history(path: &PathBuf) -> Vec<HistoryItem> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<HistoryItem>>(&content).unwrap_or_default()
+}
+
+fn write_history(path: &PathBuf, items: &[HistoryItem]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let content = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &content).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, content).map_err(|e| e.to_string())
+}
+
+fn upsert_history_item(app: &tauri::AppHandle, item: HistoryItem) {
+    let path = history_file(app);
+    let mut list = read_history(&path);
+    list.retain(|existing| {
+        existing.gid != item.gid
+            && (item.file_path.is_empty() || existing.file_path != item.file_path)
+    });
+    list.insert(0, item);
+    list.truncate(MAX_HISTORY_ITEMS);
+    let _ = write_history(&path, &list);
+}
+
+fn history_item_from_aria2(entry: &serde_json::Value) -> Option<HistoryItem> {
+    let gid = entry.get("gid")?.as_str()?.to_string();
+    let status = entry.get("status")?.as_str()?.to_string();
+    if status != "complete" && status != "error" {
+        return None;
+    }
+    let dir = entry
+        .get("dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let file = entry
+        .get("files")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+    let file_path = file
+        .and_then(|f| f.get("path"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
+    let uri = file
+        .and_then(|f| f.get("uris"))
+        .and_then(|u| u.as_array())
+        .and_then(|a| a.first())
+        .and_then(|u| u.get("uri"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let file_name = if !file_path.is_empty() {
+        file_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string()
+    } else if !uri.is_empty() {
+        uri.split(['?', '#'])
+            .next()
+            .unwrap_or(&uri)
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string()
+    } else {
+        "download".to_string()
+    };
+    let parse_u64 = |k: &str| -> u64 {
+        entry
+            .get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let error_message = entry
+        .get("errorMessage")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let finished_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(HistoryItem {
+        gid,
+        status,
+        file_name,
+        file_path,
+        uri,
+        dir,
+        total_length: parse_u64("totalLength"),
+        completed_length: parse_u64("completedLength"),
+        error_message,
+        finished_at,
+    })
+}
+
+#[tauri::command]
+fn get_download_history(app: tauri::AppHandle) -> Vec<HistoryItem> {
+    read_history(&history_file(&app))
+}
+
+#[tauri::command]
+fn remove_history_item(gid: String, app: tauri::AppHandle) -> Result<(), String> {
+    let path = history_file(&app);
+    let mut list = read_history(&path);
+    let before = list.len();
+    list.retain(|it| it.gid != gid);
+    if list.len() != before {
+        write_history(&path, &list)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_sort_by_category(app: tauri::AppHandle) -> bool {
     read_settings(&settings_file(&app)).sort_by_category
@@ -1121,9 +1275,40 @@ fn request_close(window: tauri::WebviewWindow) {
     }
 }
 
+fn flush_stopped_to_history(app: &tauri::AppHandle, port: u16, secret: &str) {
+    let Some(stopped) = aria2_rpc(
+        port,
+        secret,
+        "aria2.tellStopped",
+        serde_json::json!([
+            -1,
+            100,
+            [
+                "gid",
+                "status",
+                "totalLength",
+                "completedLength",
+                "dir",
+                "errorMessage",
+                "files"
+            ]
+        ]),
+    ) else {
+        return;
+    };
+    let Some(entries) = stopped.as_array() else {
+        return;
+    };
+    for entry in entries.iter().rev() {
+        if let Some(hist) = history_item_from_aria2(entry) {
+            upsert_history_item(app, hist);
+        }
+    }
+}
+
 /// Quit instantaneously from the user's perspective: hide the window and tray
-/// icon immediately (0ms), then flush aria2's session and exit cleanly off the
-/// UI thread so there is never a 2-second freeze on Close.
+/// icon immediately (0ms), then flush completed history + aria2's session and
+/// exit cleanly off the UI thread so nothing is ever lost on Close.
 fn quit_completely(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         if state.quitting.swap(true, Ordering::SeqCst) {
@@ -1139,6 +1324,7 @@ fn quit_completely(app: &tauri::AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         if let Some(state) = handle.try_state::<Aria2State>() {
+            flush_stopped_to_history(&handle, state.port, &state.secret);
             shutdown_aria2(&state);
         }
         handle.exit(0);
@@ -1713,7 +1899,19 @@ fn spawn_completion_watcher(
                 port,
                 &secret,
                 "aria2.tellStopped",
-                serde_json::json!([0, 100, ["gid", "status", "files"]]),
+                serde_json::json!([
+                    -1,
+                    100,
+                    [
+                        "gid",
+                        "status",
+                        "totalLength",
+                        "completedLength",
+                        "dir",
+                        "errorMessage",
+                        "files"
+                    ]
+                ]),
             ) else {
                 continue; // aria2 not up yet (or gone); try again.
             };
@@ -1736,8 +1934,17 @@ fn spawn_completion_watcher(
                 if !seen.insert(gid.to_owned()) {
                     continue; // Already handled: exactly-once per download.
                 }
+                // Always persist newly completed/failed downloads to history.json
+                // so they survive closing and reopening Flux (aria2.session only
+                // retains incomplete downloads).
+                if let Some(hist) = history_item_from_aria2(entry) {
+                    upsert_history_item(&app, hist);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.emit("flux://history-updated", ());
+                    }
+                }
                 if !seeded {
-                    continue; // Pre-existing result from before launch.
+                    continue; // Pre-existing result from before launch: don't toast.
                 }
                 if entry.get("status").and_then(|s| s.as_str()) != Some("complete") {
                     continue;
@@ -1782,6 +1989,8 @@ struct BridgeDownloadRequest {
     cookies: Option<String>,
     #[serde(default)]
     show_window: Option<bool>,
+    #[serde(default)]
+    paused: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1850,7 +2059,7 @@ fn summarize_aria2_item(entry: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn build_bridge_list(aria_port: u16, aria_secret: &str) -> serde_json::Value {
+fn build_bridge_list(app: &tauri::AppHandle, aria_port: u16, aria_secret: &str) -> serde_json::Value {
     let keys = serde_json::json!([
         "gid",
         "status",
@@ -1894,8 +2103,38 @@ fn build_bridge_list(aria_port: u16, aria_secret: &str) -> serde_json::Value {
         .unwrap_or(0);
 
     let mut items = Vec::new();
+    let mut seen_gids = HashSet::new();
+    let mut seen_paths = HashSet::new();
     for entry in active.iter().chain(waiting.iter()).chain(stopped.iter()) {
-        items.push(summarize_aria2_item(entry));
+        let item = summarize_aria2_item(entry);
+        if let Some(g) = item.get("gid").and_then(|v| v.as_str()) {
+            seen_gids.insert(g.to_string());
+        }
+        if let Some(p) = item.get("filePath").and_then(|v| v.as_str()) {
+            if !p.is_empty() {
+                seen_paths.insert(p.to_string());
+            }
+        }
+        items.push(item);
+    }
+    // Append recent persisted history so completed downloads remain visible in
+    // the Chrome popup even after restarting Flux.
+    for h in read_history(&history_file(app)).into_iter().take(15) {
+        if seen_gids.contains(&h.gid)
+            || (!h.file_path.is_empty() && seen_paths.contains(&h.file_path))
+        {
+            continue;
+        }
+        items.push(serde_json::json!({
+            "gid": h.gid,
+            "status": h.status,
+            "fileName": h.file_name,
+            "filePath": h.file_path,
+            "dir": h.dir,
+            "totalLength": h.total_length,
+            "completedLength": h.completed_length,
+            "downloadSpeed": 0,
+        }));
     }
 
     serde_json::json!({
@@ -2089,13 +2328,13 @@ fn handle_bridge_connection(
             &mut stream,
             "200 OK",
             origin,
-            r#"{"ok":true,"app":"Flux","version":"0.1.1"}"#,
+            r#"{"ok":true,"app":"Flux","version":"0.1.2"}"#,
         );
         return;
     }
 
     if method == "GET" && path == "/api/list" {
-        let payload = build_bridge_list(aria_port, aria_secret).to_string();
+        let payload = build_bridge_list(app, aria_port, aria_secret).to_string();
         write_bridge_response(&mut stream, "200 OK", origin, &payload);
         return;
     }
@@ -2131,14 +2370,19 @@ fn handle_bridge_connection(
                 None => Err("Missing gid".into()),
             },
             "removeResult" => match req.gid {
-                Some(g) => aria2_rpc(
-                    aria_port,
-                    aria_secret,
-                    "aria2.removeDownloadResult",
-                    serde_json::json!([g]),
-                )
-                .map(|_| ())
-                .ok_or_else(|| "Could not remove download".into()),
+                Some(g) => {
+                    let _ = aria2_rpc(
+                        aria_port,
+                        aria_secret,
+                        "aria2.removeDownloadResult",
+                        serde_json::json!([&g]),
+                    );
+                    let _ = remove_history_item(g, app.clone());
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.emit("flux://history-updated", ());
+                    }
+                    Ok(())
+                }
                 None => Err("Missing gid".into()),
             },
             "openFile" => match req.path {
@@ -2214,7 +2458,14 @@ fn handle_bridge_connection(
             serde_json::Value::String("1M".into()),
         );
         opts.insert("continue".into(), serde_json::Value::String("true".into()));
-        opts.insert("pause".into(), serde_json::Value::String("false".into()));
+        opts.insert(
+            "pause".into(),
+            serde_json::Value::String(if req.paused.unwrap_or(false) {
+                "true".into()
+            } else {
+                "false".into()
+            }),
+        );
 
         let clean_name = req
             .filename
@@ -2272,6 +2523,9 @@ fn handle_bridge_connection(
         }
         match added_gid {
             Some(gid) => {
+                // Flush aria2.session immediately so newly queued or "Download Later"
+                // items survive closing Flux right away.
+                let _ = aria2_rpc(aria_port, aria_secret, "aria2.saveSession", serde_json::json!([]));
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.emit("flux://download-added", ());
                 }
@@ -2352,6 +2606,8 @@ pub fn run() {
             get_sort_by_category,
             set_sort_by_category,
             resolve_download_dir_for_url,
+            get_download_history,
+            remove_history_item,
             open_file,
             open_url,
             open_folder,
