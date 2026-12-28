@@ -52,6 +52,259 @@ const APP_ID: &str = "ir.parsamhe.flux";
 /// (Chrome / Edge / Brave) to hand off downloads directly to aria2.
 const EXTENSION_BRIDGE_PORT: u16 = 46890;
 
+/// Fixed Chrome/Edge/Brave extension ID derived from the public key in
+/// `extension/manifest.json`, used for Native Messaging auto-wake.
+const EXTENSION_ID: &str = "diamedljlpciigngmdlddkkbohecmegi";
+
+#[cfg(windows)]
+mod win_reg {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+
+    pub fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn set_hkcu_sz(subkey: &str, name: &str, data: &str) -> bool {
+        let sk = to_wide(subkey);
+        let mut hkey: isize = 0;
+        let st = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sk.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if st != 0 || hkey == 0 {
+            return false;
+        }
+        let n_wide = if name.is_empty() {
+            None
+        } else {
+            Some(to_wide(name))
+        };
+        let d_wide = to_wide(data);
+        let ok = unsafe {
+            let res = RegSetValueExW(
+                hkey,
+                n_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+                0,
+                REG_SZ,
+                d_wide.as_ptr() as *const u8,
+                (d_wide.len() * 2) as u32,
+            );
+            let _ = RegCloseKey(hkey);
+            res == 0
+        };
+        ok
+    }
+
+    pub fn delete_hkcu_value(subkey: &str, name: &str) -> bool {
+        let sk = to_wide(subkey);
+        let mut hkey: isize = 0;
+        let st = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_SET_VALUE, &mut hkey)
+        };
+        if st != 0 || hkey == 0 {
+            return true;
+        }
+        let n_wide = to_wide(name);
+        let ok = unsafe {
+            let res = RegDeleteValueW(hkey, n_wide.as_ptr());
+            let _ = RegCloseKey(hkey);
+            res == 0 || res == 2 // ERROR_FILE_NOT_FOUND
+        };
+        ok
+    }
+
+    pub fn read_hkcu_dword(subkey: &str, name: &str) -> Option<u32> {
+        let sk = to_wide(subkey);
+        let mut hkey: isize = 0;
+        let st = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+        };
+        if st != 0 || hkey == 0 {
+            return None;
+        }
+        let n_wide = to_wide(name);
+        let mut val: u32 = 0;
+        let mut val_type: u32 = 0;
+        let mut size: u32 = 4;
+        let res = unsafe {
+            let r = RegQueryValueExW(
+                hkey,
+                n_wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                (&mut val as *mut u32) as *mut u8,
+                &mut size,
+            );
+            let _ = RegCloseKey(hkey);
+            r
+        };
+        if res == 0 && val_type == REG_DWORD {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn read_hkcu_sz(subkey: &str, name: &str) -> Option<String> {
+        let sk = to_wide(subkey);
+        let mut hkey: isize = 0;
+        let st = unsafe {
+            RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey)
+        };
+        if st != 0 || hkey == 0 {
+            return None;
+        }
+        let n_wide = to_wide(name);
+        let mut val_type: u32 = 0;
+        let mut size: u32 = 0;
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                n_wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if q1 != 0 || size == 0 || size > 16384 || (val_type != REG_SZ && val_type != 2) {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut byte_len = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            let r = RegQueryValueExW(
+                hkey,
+                n_wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            );
+            let _ = RegCloseKey(hkey);
+            r
+        };
+        if q2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+/// Parse Windows `ProxyServer` value (either `host:port` or
+/// `http=host:port;https=host:port;socks=...`) into an HTTP proxy URL for aria2.
+fn parse_windows_proxy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains('=') {
+        let mut http_entry = None;
+        let mut https_entry = None;
+        for part in trimmed.split(';') {
+            if let Some((proto, addr)) = part.split_once('=') {
+                let p = proto.trim().to_ascii_lowercase();
+                let a = addr.trim();
+                if a.is_empty() {
+                    continue;
+                }
+                if p == "https" {
+                    https_entry = Some(a);
+                } else if p == "http" {
+                    http_entry = Some(a);
+                }
+            }
+        }
+        https_entry.or(http_entry)?
+    } else {
+        trimmed
+    };
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(candidate.to_string())
+    } else {
+        Some(format!("http://{candidate}"))
+    }
+}
+
+/// Read the active Windows System Proxy (set by v2rayN, Hiddify, Clash, etc.)
+/// so aria2 automatically works when a VPN is connected.
+#[cfg(windows)]
+fn read_windows_system_proxy() -> Option<String> {
+    const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let enabled = win_reg::read_hkcu_dword(INET_KEY, "ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server = win_reg::read_hkcu_sz(INET_KEY, "ProxyServer")?;
+    parse_windows_proxy(&server)
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_proxy() -> Option<String> {
+    None
+}
+
 struct Aria2State {
     child: Mutex<Option<CommandChild>>,
     port: u16,
@@ -293,6 +546,86 @@ fn open_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err("Only HTTP/HTTPS links can be opened.".into());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op = win_reg::to_wide("open");
+        let target = win_reg::to_wide(trimmed);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if res <= 32 {
+            return Err(format!("Could not open URL (Windows code {res})."));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trimmed;
+        Err("Opening URLs is only supported on Windows.".into())
+    }
+}
+
+#[tauri::command]
+fn get_launch_at_startup() -> bool {
+    #[cfg(windows)]
+    {
+        win_reg::read_hkcu_sz(r"Software\Microsoft\Windows\CurrentVersion\Run", "Flux").is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+fn set_launch_at_startup(enabled: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --minimized", exe.to_string_lossy());
+            if !win_reg::set_hkcu_sz(RUN_KEY, "Flux", &cmd) {
+                return Err("Could not enable launch at startup.".into());
+            }
+            Ok(true)
+        } else {
+            let _ = win_reg::delete_hkcu_value(RUN_KEY, "Flux");
+            Ok(false)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     let target = PathBuf::from(path.trim());
     if !target.exists() {
@@ -391,14 +724,28 @@ fn request_close(window: tauri::WebviewWindow) {
     }
 }
 
+/// Quit instantaneously from the user's perspective: hide the window and tray
+/// icon immediately (0ms), then flush aria2's session and exit cleanly off the
+/// UI thread so there is never a 2-second freeze on Close.
 fn quit_completely(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        state.quitting.store(true, Ordering::SeqCst);
+        if state.quitting.swap(true, Ordering::SeqCst) {
+            return;
+        }
     }
-    if let Some(state) = app.try_state::<Aria2State>() {
-        shutdown_aria2(&state);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
     }
-    app.exit(0);
+    if let Some(tray) = app.tray_by_id("flux-tray") {
+        let _ = tray.set_visible(false);
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        if let Some(state) = handle.try_state::<Aria2State>() {
+            shutdown_aria2(&state);
+        }
+        handle.exit(0);
+    });
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -445,8 +792,9 @@ fn aria2_args(
     session_file: &PathBuf,
     download_dir: &PathBuf,
     speed_limit_bytes: u64,
+    system_proxy: Option<&str>,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "--enable-rpc=true".into(),
         // RPC is localhost-only, never exposed to the LAN/internet.
         "--rpc-listen-all=false".into(),
@@ -469,6 +817,8 @@ fn aria2_args(
         "--max-connection-per-server=8".into(),
         "--min-split-size=1M".into(),
         "--continue=true".into(),
+        // Avoid IPv6 stalls on TUN-mode VPNs that drop IPv6 packets.
+        "--disable-ipv6=true".into(),
         // No auto-resume: downloads restored from the session file start
         // paused and only continue when the user presses Resume. New
         // downloads added from the UI pass pause=false explicitly in
@@ -483,7 +833,11 @@ fn aria2_args(
         "--file-allocation=none".into(),
         "--console-log-level=warn".into(),
         "--summary-interval=0".into(),
-    ]
+    ];
+    if let Some(proxy) = system_proxy {
+        args.push(format!("--all-proxy={proxy}"));
+    }
+    args
 }
 
 /// Force every download in a saved aria2 session to restore as paused.
@@ -609,12 +963,12 @@ fn shutdown_aria2(state: &Aria2State) {
 
     // Poll until aria2 closes its RPC port (exited cleanly) or timeout.
     if let Ok(addr) = format!("127.0.0.1:{}", state.port).parse() {
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         while Instant::now() < deadline {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_err() {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_err() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
     if let Ok(mut guard) = state.child.lock() {
@@ -688,93 +1042,182 @@ fn register_windows_notification_identity() {
     extern "system" {
         fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
     }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegCreateKeyExW(
-            h_key: isize,
-            lp_sub_key: *const u16,
-            reserved: u32,
-            lp_class: *const u16,
-            dw_options: u32,
-            sam_desired: u32,
-            lp_security_attributes: *const std::ffi::c_void,
-            phk_result: *mut isize,
-            lpdw_disposition: *mut u32,
-        ) -> i32;
-        fn RegSetValueExW(
-            h_key: isize,
-            lp_value_name: *const u16,
-            reserved: u32,
-            dw_type: u32,
-            lp_data: *const u8,
-            cb_data: u32,
-        ) -> i32;
-        fn RegCloseKey(h_key: isize) -> i32;
-    }
 
-    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
-    const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
-
-    let to_wide = |s: &str| -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    };
-
-    let app_id_wide = to_wide(APP_ID);
+    let app_id_wide = win_reg::to_wide(APP_ID);
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(app_id_wide.as_ptr());
     }
 
-    let subkey = to_wide(&format!(r"Software\Classes\AppUserModelId\{APP_ID}"));
-    let mut hkey: isize = 0;
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut hkey,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 || hkey == 0 {
-        return;
-    }
-
-    let set_sz = |name: &str, data: &str| {
-        let n = to_wide(name);
-        let d = to_wide(data);
-        unsafe {
-            let _ = RegSetValueExW(
-                hkey,
-                n.as_ptr(),
-                0,
-                REG_SZ,
-                d.as_ptr() as *const u8,
-                (d.len() * 2) as u32,
-            );
-        }
-    };
-
-    set_sz("DisplayName", "Flux");
+    let subkey = format!(r"Software\Classes\AppUserModelId\{APP_ID}");
+    win_reg::set_hkcu_sz(&subkey, "DisplayName", "Flux");
     if let Ok(exe) = std::env::current_exe() {
         if let Some(icon) = exe.parent().map(|dir| dir.join("Flux.ico")) {
             if icon.exists() {
-                set_sz("IconUri", &icon.to_string_lossy());
+                win_reg::set_hkcu_sz(&subkey, "IconUri", &icon.to_string_lossy());
             }
         }
-    }
-
-    unsafe {
-        let _ = RegCloseKey(hkey);
     }
 }
 
 #[cfg(not(windows))]
 fn register_windows_notification_identity() {}
+
+/// Register Flux as a Chrome / Edge / Brave Native Messaging Host so the
+/// browser extension can wake Flux silently in the tray even when Flux is
+/// closed (and bypass any VPN proxy interfering with 127.0.0.1).
+#[cfg(windows)]
+fn register_native_messaging_host(app_data_dir: &PathBuf) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let manifest_path = app_data_dir.join("native-host.json");
+    let manifest = serde_json::json!({
+        "name": APP_ID,
+        "description": "Flux Download Manager Native Messaging Host",
+        "path": exe.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": [
+            format!("chrome-extension://{EXTENSION_ID}/")
+        ]
+    });
+    if let Ok(content) = serde_json::to_string_pretty(&manifest) {
+        let _ = std::fs::write(&manifest_path, content);
+    }
+    let manifest_str = manifest_path.to_string_lossy().into_owned();
+    let reg_paths = [
+        format!(r"Software\Google\Chrome\NativeMessagingHosts\{APP_ID}"),
+        format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{APP_ID}"),
+        format!(r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{APP_ID}"),
+        format!(r"Software\Chromium\NativeMessagingHosts\{APP_ID}"),
+    ];
+    for key in reg_paths {
+        win_reg::set_hkcu_sz(&key, "", &manifest_str);
+    }
+}
+
+#[cfg(not(windows))]
+fn register_native_messaging_host(_app_data_dir: &PathBuf) {}
+
+/// True when Chrome/Edge launched Flux.exe as a Native Messaging host.
+fn is_native_host_invocation() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        arg.starts_with("chrome-extension://")
+            || arg.starts_with("moz-extension://")
+            || arg == "--native-host"
+    })
+}
+
+fn bridge_local_call(method: &str, path: &str, body: Option<&str>) -> Option<String> {
+    let payload = body.unwrap_or("");
+    let content_type_hdr = if body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.0\r\n\
+         Host: 127.0.0.1\r\n\
+         Origin: chrome-extension://{EXTENSION_ID}\r\n\
+         X-Flux-Client: flux-ext\r\n\
+         {content_type_hdr}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {payload}",
+        payload.len()
+    );
+    let addr = format!("127.0.0.1:{EXTENSION_BRIDGE_PORT}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).ok()?;
+    let idx = raw.find("\r\n\r\n")? + 4;
+    Some(raw[idx..].trim().to_string())
+}
+
+fn write_native_message(json: &str) {
+    let bytes = json.as_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(&len);
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
+}
+
+/// Handle one Chrome Native Messaging request over stdin/stdout:
+/// if Flux is not running yet, launch Flux silently in the tray (`--minimized`),
+/// wait until its bridge is ready, forward the command, and reply cleanly.
+fn run_native_host_mode() {
+    let mut stdin = std::io::stdin();
+    let mut len_buf = [0u8; 4];
+    if stdin.read_exact(&mut len_buf).is_err() {
+        return;
+    }
+    let msg_len = u32::from_le_bytes(len_buf) as usize;
+    if msg_len == 0 || msg_len > 128 * 1024 {
+        write_native_message(r#"{"ok":false,"error":"Invalid message size"}"#);
+        return;
+    }
+    let mut payload = vec![0u8; msg_len];
+    if stdin.read_exact(&mut payload).is_err() {
+        return;
+    }
+    let Ok(req) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+        write_native_message(r#"{"ok":false,"error":"Invalid JSON"}"#);
+        return;
+    };
+
+    let action = req
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("health");
+    let auto_wake = req.get("autoWake").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    // Ensure Flux is awake in the tray if requested (e.g., on download handoff).
+    if bridge_local_call("GET", "/api/health", None).is_none() {
+        if !auto_wake {
+            write_native_message(r#"{"ok":false,"connected":false}"#);
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--minimized")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+            }
+            let _ = cmd.spawn();
+        }
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < deadline {
+            if bridge_local_call("GET", "/api/health", None).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    let body_str = req.to_string();
+    let response = match action {
+        "health" => bridge_local_call("GET", "/api/health", None),
+        "list" => bridge_local_call("GET", "/api/list", None),
+        "download" => bridge_local_call("POST", "/api/download", Some(&body_str)),
+        "itemAction" => bridge_local_call("POST", "/api/action", Some(&body_str)),
+        _ => Some(r#"{"ok":false,"error":"Unknown action"}"#.to_string()),
+    };
+
+    match response {
+        Some(json) if !json.is_empty() => write_native_message(&json),
+        _ => write_native_message(r#"{"ok":false,"error":"Flux did not respond in time"}"#),
+    }
+}
 
 /// One aria2 JSON-RPC call over a short-lived localhost connection.
 /// Uses HTTP/1.0 so aria2 never uses chunked transfer encoding.
@@ -834,10 +1277,16 @@ fn user_is_watching(app: &tauri::AppHandle) -> bool {
 /// launch never toast. Each gid is recorded before notifying, so a download
 /// can never toast twice, and one that completes while the user is watching
 /// is marked seen silently (no late toast after minimizing).
-fn spawn_completion_watcher(app: tauri::AppHandle, port: u16, secret: String) {
+fn spawn_completion_watcher(
+    app: tauri::AppHandle,
+    port: u16,
+    secret: String,
+    initial_proxy: Option<String>,
+) {
     std::thread::spawn(move || {
         let mut seen: HashSet<String> = HashSet::new();
         let mut seeded = false;
+        let mut last_proxy = initial_proxy;
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let quitting = app
@@ -846,6 +1295,22 @@ fn spawn_completion_watcher(app: tauri::AppHandle, port: u16, secret: String) {
                 .unwrap_or(false);
             if quitting {
                 return;
+            }
+            // Live-sync Windows System Proxy so toggling VPN ON/OFF works
+            // immediately without restarting Flux.
+            let current_proxy = read_windows_system_proxy();
+            if current_proxy != last_proxy {
+                let proxy_val = current_proxy.as_deref().unwrap_or("");
+                if aria2_rpc(
+                    port,
+                    &secret,
+                    "aria2.changeGlobalOption",
+                    serde_json::json!([{ "all-proxy": proxy_val }]),
+                )
+                .is_some()
+                {
+                    last_proxy = current_proxy;
+                }
             }
             let Some(stopped) = aria2_rpc(
                 port,
@@ -920,6 +1385,128 @@ struct BridgeDownloadRequest {
     cookies: Option<String>,
     #[serde(default)]
     show_window: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeActionRequest {
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    gid: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+fn summarize_aria2_item(entry: &serde_json::Value) -> serde_json::Value {
+    let gid = entry.get("gid").and_then(|v| v.as_str()).unwrap_or("");
+    let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("waiting");
+    let dir = entry.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+    let file = entry
+        .get("files")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+    let file_path = file
+        .and_then(|f| f.get("path"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("");
+    let uri = file
+        .and_then(|f| f.get("uris"))
+        .and_then(|u| u.as_array())
+        .and_then(|a| a.first())
+        .and_then(|u| u.get("uri"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let file_name = if !file_path.is_empty() {
+        file_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+    } else if !uri.is_empty() {
+        uri.split('?')
+            .next()
+            .unwrap_or(uri)
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+    } else {
+        "download"
+    };
+    let parse_u64 = |k: &str| -> u64 {
+        entry
+            .get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    serde_json::json!({
+        "gid": gid,
+        "status": status,
+        "fileName": file_name,
+        "filePath": file_path,
+        "dir": dir,
+        "totalLength": parse_u64("totalLength"),
+        "completedLength": parse_u64("completedLength"),
+        "downloadSpeed": parse_u64("downloadSpeed"),
+    })
+}
+
+fn build_bridge_list(aria_port: u16, aria_secret: &str) -> serde_json::Value {
+    let keys = serde_json::json!([
+        "gid",
+        "status",
+        "totalLength",
+        "completedLength",
+        "downloadSpeed",
+        "dir",
+        "files"
+    ]);
+    let active = aria2_rpc(aria_port, aria_secret, "aria2.tellActive", serde_json::json!([keys]))
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let waiting = aria2_rpc(
+        aria_port,
+        aria_secret,
+        "aria2.tellWaiting",
+        serde_json::json!([0, 30, keys]),
+    )
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default();
+    let stopped = aria2_rpc(
+        aria_port,
+        aria_secret,
+        "aria2.tellStopped",
+        serde_json::json!([-1, 15, keys]),
+    )
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default();
+    let stat = aria2_rpc(aria_port, aria_secret, "aria2.getGlobalStat", serde_json::json!([]))
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let total_speed: u64 = stat
+        .get("downloadSpeed")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let num_active: u64 = stat
+        .get("numActive")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let mut items = Vec::new();
+    for entry in active.iter().chain(waiting.iter()).chain(stopped.iter()) {
+        items.push(summarize_aria2_item(entry));
+    }
+
+    serde_json::json!({
+        "ok": true,
+        "totalSpeed": total_speed,
+        "activeCount": num_active,
+        "items": items
+    })
 }
 
 fn is_allowed_extension_origin(origin: Option<&str>) -> bool {
@@ -1101,6 +1688,80 @@ fn handle_bridge_connection(
         return;
     }
 
+    if method == "GET" && path == "/api/list" {
+        let payload = build_bridge_list(aria_port, aria_secret).to_string();
+        write_bridge_response(&mut stream, "200 OK", origin, &payload);
+        return;
+    }
+
+    if method == "POST" && path == "/api/action" {
+        let Ok(req) = serde_json::from_slice::<BridgeActionRequest>(&body) else {
+            write_bridge_response(
+                &mut stream,
+                "400 Bad Request",
+                origin,
+                r#"{"ok":false,"error":"Invalid JSON payload"}"#,
+            );
+            return;
+        };
+        let cmd = req.command.as_deref().unwrap_or("");
+        let result: Result<(), String> = match cmd {
+            "pause" => match req.gid {
+                Some(g) => aria2_rpc(aria_port, aria_secret, "aria2.pause", serde_json::json!([g]))
+                    .map(|_| ())
+                    .ok_or_else(|| "Could not pause download".into()),
+                None => Err("Missing gid".into()),
+            },
+            "resume" => match req.gid {
+                Some(g) => aria2_rpc(aria_port, aria_secret, "aria2.unpause", serde_json::json!([g]))
+                    .map(|_| ())
+                    .ok_or_else(|| "Could not resume download".into()),
+                None => Err("Missing gid".into()),
+            },
+            "remove" => match req.gid {
+                Some(g) => aria2_rpc(aria_port, aria_secret, "aria2.remove", serde_json::json!([g]))
+                    .map(|_| ())
+                    .ok_or_else(|| "Could not cancel download".into()),
+                None => Err("Missing gid".into()),
+            },
+            "removeResult" => match req.gid {
+                Some(g) => aria2_rpc(
+                    aria_port,
+                    aria_secret,
+                    "aria2.removeDownloadResult",
+                    serde_json::json!([g]),
+                )
+                .map(|_| ())
+                .ok_or_else(|| "Could not remove download".into()),
+                None => Err("Missing gid".into()),
+            },
+            "openFile" => match req.path {
+                Some(p) => open_file(p),
+                None => Err("Missing file path".into()),
+            },
+            "openFolder" => match req.path {
+                Some(p) => open_folder(p),
+                None => Err("Missing folder path".into()),
+            },
+            "showApp" => {
+                show_main_window(app);
+                Ok(())
+            }
+            _ => Err("Unknown command".into()),
+        };
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.emit("flux://download-added", ());
+        }
+        match result {
+            Ok(()) => write_bridge_response(&mut stream, "200 OK", origin, r#"{"ok":true}"#),
+            Err(e) => {
+                let payload = serde_json::json!({ "ok": false, "error": e }).to_string();
+                write_bridge_response(&mut stream, "400 Bad Request", origin, &payload);
+            }
+        }
+        return;
+    }
+
     if method == "POST" && path == "/api/download" {
         let is_json = headers
             .get("content-type")
@@ -1184,7 +1845,19 @@ fn handle_bridge_connection(
         }
 
         let params = serde_json::json!([[url], serde_json::Value::Object(opts)]);
-        match aria2_rpc(aria_port, aria_secret, "aria2.addUri", params) {
+        // Retry briefly in case Flux was just cold-woken by Chrome and aria2c
+        // is still finishing binding its localhost RPC port.
+        let mut added_gid = None;
+        for attempt in 0..6 {
+            if let Some(gid) = aria2_rpc(aria_port, aria_secret, "aria2.addUri", params.clone()) {
+                added_gid = Some(gid);
+                break;
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(180));
+            }
+        }
+        match added_gid {
             Some(gid) => {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.emit("flux://download-added", ());
@@ -1242,9 +1915,14 @@ fn spawn_extension_bridge(app: tauri::AppHandle, aria_port: u16, aria_secret: St
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if is_native_host_invocation() {
+        run_native_host_mode();
+        return;
+    }
     if !ensure_single_instance() {
         return;
     }
+    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     // Before any window exists, so Windows groups the process (and its
     // toasts) under Flux's AppUserModelID even in the portable build.
     register_windows_notification_identity();
@@ -1259,7 +1937,10 @@ pub fn run() {
             set_download_dir,
             pick_download_dir,
             open_file,
+            open_url,
             open_folder,
+            get_launch_at_startup,
+            set_launch_at_startup,
             set_downloads_active,
             hide_to_tray,
             quit_app,
@@ -1292,7 +1973,7 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
 
             let app_data_dir = handle
@@ -1300,6 +1981,10 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from(".flux-data"));
             let _ = std::fs::create_dir_all(&app_data_dir);
+
+            // Register Chrome / Edge / Brave Native Messaging host manifest so
+            // the browser extension can wake Flux silently in the tray.
+            register_native_messaging_host(&app_data_dir);
 
             // aria2 expects the input session file to exist on first run.
             let session_file = app_data_dir.join("aria2.session");
@@ -1316,7 +2001,15 @@ pub fn run() {
             let port = free_port();
             let secret = random_secret();
             let speed_limit = read_settings(&app_data_dir.join("settings.json")).speed_limit_bytes;
-            let args = aria2_args(port, &secret, &session_file, &download_dir, speed_limit);
+            let system_proxy = read_windows_system_proxy();
+            let args = aria2_args(
+                port,
+                &secret,
+                &session_file,
+                &download_dir,
+                speed_limit,
+                system_proxy.as_deref(),
+            );
 
             let (child, error) = match start_aria2(&handle, &args) {
                 Ok(child) => (Some(child), None),
@@ -1337,17 +2030,22 @@ pub fn run() {
             });
 
             // Clicking a completion toast brings Flux back from the tray.
-            // (Windows only reports the click while the toast is on screen;
-            // once it sits in the Action Center, the tray icon is the way
-            // back.)
             {
                 let handle_for_action = handle.clone();
                 let _ = handle.notification().on_action(move |_| {
                     show_main_window(&handle_for_action);
                 });
             }
-            spawn_completion_watcher(handle.clone(), port, secret.clone());
+            spawn_completion_watcher(handle.clone(), port, secret.clone(), system_proxy);
             spawn_extension_bridge(handle.clone(), port, secret.clone());
+
+            // Only show the window on normal launch; `--minimized` starts
+            // silently in the tray with zero flicker.
+            if !start_minimized {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.show();
+                }
+            }
 
             // System tray icon (bottom-right, near the clock on Windows).
             // Left-click restores the window; right-click opens the menu.

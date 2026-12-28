@@ -1,8 +1,10 @@
 // Flux Browser Extension — Manifest V3 Service Worker
-// Hands off browser downloads, right-click links, and direct HTML5 videos
-// to Flux's localhost bridge (127.0.0.1:46890).
+// Silently hands off downloads to Flux (never steals focus from Chrome!),
+// auto-wakes Flux in the system tray via Native Messaging when closed, and
+// serves live download state + controls to the extension popup.
 
 const BRIDGE_BASE = "http://127.0.0.1:46890";
+const NATIVE_HOST = "ir.parsamhe.flux";
 const CLIENT_HEADER = { "X-Flux-Client": "flux-ext" };
 
 const DEFAULT_SETTINGS = {
@@ -19,7 +21,7 @@ const INTERCEPT_EXTENSIONS = new Set([
   "bin", "pkg", "torrent",
 ]);
 
-const MIN_AUTO_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB fallback for extension-less URLs
+const MIN_AUTO_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB fallback
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -49,7 +51,6 @@ function getExtensionFromPath(str) {
 function shouldInterceptDownload(item) {
   const url = item.finalUrl || item.url;
   if (!isHttpUrl(url)) return false;
-  // Never intercept downloads created by extensions (avoids loops).
   if (item.byExtensionId) return false;
 
   const extFromFile = getExtensionFromPath(item.filename);
@@ -73,65 +74,159 @@ async function getCookieHeader(url) {
   }
 }
 
-async function checkFluxHealth() {
+function sendNative(payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, payload, (response) => {
+        if (chrome.runtime.lastError || !response) {
+          resolve(null);
+        } else {
+          resolve(response);
+        }
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function fetchBridge(path, options = {}, timeoutMs = 2000) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1200);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${BRIDGE_BASE}/api/health`, {
-      method: "GET",
-      headers: CLIENT_HEADER,
+    const res = await fetch(`${BRIDGE_BASE}${path}`, {
+      ...options,
+      headers: {
+        ...CLIENT_HEADER,
+        ...(options.headers || {}),
+      },
       signal: controller.signal,
     });
-    if (!res.ok) return { connected: false };
-    const data = await res.json();
-    return { connected: Boolean(data?.ok), version: data?.version || "0.1.0" };
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
   } catch {
-    return { connected: false };
+    return null;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function sendToFlux({ url, filename, referer, showWindow = true }) {
+function updateBadge(activeCount) {
+  try {
+    if (activeCount > 0) {
+      chrome.action.setBadgeBackgroundColor({ color: "#0a84ff" });
+      chrome.action.setBadgeText({ text: String(activeCount) });
+    } else {
+      chrome.action.setBadgeText({ text: "" });
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function checkFluxHealth(autoWake = false) {
+  const res = await fetchBridge("/api/health", { method: "GET" }, 1000);
+  if (res?.ok && res.data?.ok) {
+    return { connected: true, version: res.data.version || "0.1.0" };
+  }
+  const native = await sendNative({ action: "health", autoWake });
+  if (native?.ok) {
+    return { connected: true, version: native.version || "0.1.0" };
+  }
+  return { connected: false };
+}
+
+async function getFluxList() {
+  const res = await fetchBridge("/api/list", { method: "GET" }, 1500);
+  if (res?.ok && res.data?.ok) {
+    updateBadge(res.data.activeCount || 0);
+    return res.data;
+  }
+  // Fallback over Native Messaging (never blocked by VPN system proxies).
+  const native = await sendNative({ action: "list", autoWake: false });
+  if (native?.ok) {
+    updateBadge(native.activeCount || 0);
+    return native;
+  }
+  updateBadge(0);
+  return { ok: false, connected: false, items: [], totalSpeed: 0, activeCount: 0 };
+}
+
+async function runFluxAction({ command, gid, path, autoWake = false }) {
+  const body = { command, gid, path };
+  const res = await fetchBridge(
+    "/api/action",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    2000,
+  );
+  if (res?.ok && res.data?.ok) {
+    return { ok: true };
+  }
+  const native = await sendNative({
+    action: "itemAction",
+    autoWake,
+    command,
+    gid,
+    path,
+  });
+  if (native?.ok) {
+    return { ok: true };
+  }
+  return { ok: false, error: native?.error || res?.data?.error || "Flux is offline" };
+}
+
+async function sendToFlux({ url, filename, referer, showWindow = false }) {
   if (!isHttpUrl(url)) {
     return { ok: false, error: "Only direct HTTP/HTTPS links are supported." };
   }
   const cookies = await getCookieHeader(url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
-  try {
-    const res = await fetch(`${BRIDGE_BASE}/api/download`, {
+  const payload = {
+    url,
+    filename: filename || undefined,
+    referer: referer || undefined,
+    userAgent: navigator.userAgent,
+    cookies: cookies || undefined,
+    showWindow,
+  };
+
+  // Fast path: Flux is already open and reachable on 127.0.0.1:46890.
+  const res = await fetchBridge(
+    "/api/download",
+    {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...CLIENT_HEADER,
-      },
-      body: JSON.stringify({
-        url,
-        filename: filename || undefined,
-        referer: referer || undefined,
-        userAgent: navigator.userAgent,
-        cookies: cookies || undefined,
-        showWindow,
-      }),
-      signal: controller.signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.ok) {
-      return {
-        ok: false,
-        error: data?.error || `Flux returned HTTP ${res.status}`,
-      };
-    }
-    return { ok: true, gid: data.gid };
-  } catch {
-    return {
-      ok: false,
-      error: "Flux is not running. Open Flux first and try again.",
-    };
-  } finally {
-    clearTimeout(timer);
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    2500,
+  );
+  if (res?.ok && res.data?.ok) {
+    void getFluxList();
+    return { ok: true, gid: res.data.gid };
   }
+
+  // Auto-wake path: launch Flux silently in the tray via Native Messaging
+  // (also bypasses any VPN proxy that intercepts 127.0.0.1 in Chrome).
+  const native = await sendNative({
+    action: "download",
+    autoWake: true,
+    ...payload,
+  });
+  if (native?.ok) {
+    void getFluxList();
+    return { ok: true, gid: native.gid };
+  }
+
+  return {
+    ok: false,
+    error:
+      native?.error ||
+      res?.data?.error ||
+      "Run Flux once so Chrome can auto-start it in the background.",
+  };
 }
 
 function notify(title, message) {
@@ -177,14 +272,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const result = await sendToFlux({
     url: targetUrl,
     referer: info.pageUrl || tab?.url || "",
-    showWindow: true,
+    showWindow: false,
   });
   if (!result.ok) {
-    notify("Flux — Not Connected", result.error);
+    notify("Flux — Could not start", result.error);
   }
 });
 
-// --- Automatic Chrome download interception (with seamless fallback) ---
+// --- Automatic Chrome download interception (silent handoff + auto-wake) ---
 
 chrome.downloads.onCreated.addListener(async (item) => {
   const settings = await getSettings();
@@ -196,8 +291,6 @@ chrome.downloads.onCreated.addListener(async (item) => {
     ? item.filename.split(/[\\/]/).pop()
     : undefined;
 
-  // Pause Chrome's download while we hand it off to Flux. If Flux is closed,
-  // we resume Chrome's download immediately so nothing is ever lost.
   try {
     await chrome.downloads.pause(item.id);
   } catch {
@@ -208,7 +301,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     url,
     filename: baseFilename,
     referer: item.referrer || "",
-    showWindow: true,
+    showWindow: false,
   });
 
   if (result.ok) {
@@ -231,7 +324,20 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type === "CHECK_HEALTH") {
-    checkFluxHealth().then(sendResponse);
+    checkFluxHealth(Boolean(msg.autoWake)).then(sendResponse);
+    return true;
+  }
+  if (msg?.type === "GET_LIST") {
+    getFluxList().then(sendResponse);
+    return true;
+  }
+  if (msg?.type === "ITEM_ACTION") {
+    runFluxAction({
+      command: msg.command,
+      gid: msg.gid,
+      path: msg.path,
+      autoWake: Boolean(msg.autoWake),
+    }).then(sendResponse);
     return true;
   }
   if (msg?.type === "DOWNLOAD_URL") {
@@ -239,7 +345,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       url: msg.url,
       filename: msg.filename,
       referer: msg.referer || sender?.tab?.url || "",
-      showWindow: msg.showWindow !== false,
+      showWindow: Boolean(msg.showWindow),
     }).then(sendResponse);
     return true;
   }

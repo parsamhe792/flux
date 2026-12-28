@@ -195,13 +195,13 @@
           type: "DOWNLOAD_URL",
           url: entry.url,
           referer: window.location.href,
-          showWindow: true,
+          showWindow: false,
         },
         (res) => {
           if (chrome.runtime.lastError || !res?.ok) {
-            labelEl.textContent = "Open Flux first";
+            labelEl.textContent = "Run Flux once first";
           } else {
-            labelEl.textContent = "Sent to Flux ✓";
+            labelEl.textContent = "Downloading in Flux ✓";
           }
           setTimeout(() => {
             labelEl.textContent = "Download with Flux";

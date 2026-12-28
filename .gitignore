@@ -24,6 +24,7 @@ settings.json
 /README-TEST.txt
 !src-tauri/icons/*.ico
 portable/
+release-artifacts/
 
 # Logs
 *.log

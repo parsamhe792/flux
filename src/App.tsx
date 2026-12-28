@@ -42,6 +42,43 @@ const STATUS_LABEL: Record<DownloadStatus, string> = {
 };
 
 const THEME_STORAGE_KEY = "flux.themeMood";
+const SEEN_RELEASE_KEY = "flux.seenReleaseTag";
+const CURRENT_VERSION = "0.1.0";
+const RELEASES_API_URL =
+  "https://api.github.com/repos/parsamhe792/flux/releases?per_page=4";
+const RELEASES_PAGE_URL = "https://github.com/parsamhe792/flux/releases";
+
+interface ReleaseNote {
+  tag: string;
+  name: string;
+  body: string;
+  url: string;
+  date: string;
+}
+
+const BUILTIN_RELEASE: ReleaseNote = {
+  tag: `v${CURRENT_VERSION}`,
+  name: "Flux v0.1.0 — Initial Beta",
+  body: [
+    "• 8-connection segmented downloads powered by aria2",
+    "• Liquid Glass UI (Dark Midnight & Light Icy Alpine)",
+    "• Chrome / Edge / Brave extension with in-popup manager & video button",
+    "• Automatic VPN / Windows system proxy sync & instant tray close",
+  ].join("\n"),
+  url: RELEASES_PAGE_URL,
+  date: "Current version",
+};
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da !== db) return da > db ? 1 : -1;
+  }
+  return 0;
+}
 
 // --- Icons (crisp minimal stroke SVGs, zero external deps) -------------------
 
@@ -193,6 +230,24 @@ function MoonIcon() {
   return (
     <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
       <path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" />
+    </svg>
+  );
+}
+
+function BellIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M18 8.5a6 6 0 1 0-12 0c0 7-3 8.5-3 8.5h18s-3-1.5-3-8.5" />
+      <path d="M10.3 21a1.9 1.9 0 0 0 3.4 0" />
+    </svg>
+  );
+}
+
+function StartupIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3v8" />
+      <path d="M6.8 6.8a7.5 7.5 0 1 0 10.4 0" />
     </svg>
   );
 }
@@ -465,6 +520,14 @@ export default function App() {
   const [customUnit, setCustomUnit] = useState<"KB" | "MB">("KB");
   const [customError, setCustomError] = useState<string | null>(null);
   const [downloadDir, setDownloadDir] = useState<string>("");
+  const [launchAtStartup, setLaunchAtStartup] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [releases, setReleases] = useState<ReleaseNote[]>([BUILTIN_RELEASE]);
+  const [seenReleaseTag, setSeenReleaseTag] = useState<string>(() => {
+    if (typeof window === "undefined") return "";
+    return window.localStorage.getItem(SEEN_RELEASE_KEY) ?? "";
+  });
   const [pendingGids, setPendingGids] = useState<Set<string>>(() => new Set());
   const [mood, setMood] = useState<ThemeMood>(() => {
     if (typeof window === "undefined") return "dark";
@@ -477,6 +540,7 @@ export default function App() {
   );
   const clientRef = useRef<Aria2Client | null>(null);
   const limitMenuRef = useRef<HTMLDivElement | null>(null);
+  const notifMenuRef = useRef<HTMLDivElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const limitAppliedForEngineRef = useRef(false);
   const safeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -534,10 +598,80 @@ export default function App() {
         if (!cancelled) setDownloadDir(dir);
       })
       .catch(() => {});
+    void invoke<boolean>("get_launch_at_startup")
+      .then((enabled) => {
+        if (!cancelled) setLaunchAtStartup(enabled);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const checkForUpdates = useCallback(async () => {
+    setCheckingUpdates(true);
+    try {
+      const res = await fetch(RELEASES_API_URL, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!res.ok) return;
+      const raw = (await res.json()) as {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        html_url?: string;
+        published_at?: string;
+        draft?: boolean;
+      }[];
+      const parsed: ReleaseNote[] = raw
+        .filter((r) => !r.draft && r.tag_name)
+        .map((r) => ({
+          tag: r.tag_name!,
+          name: r.name || r.tag_name!,
+          body: (r.body || "Bug fixes and improvements.").trim(),
+          url: r.html_url || RELEASES_PAGE_URL,
+          date: r.published_at
+            ? new Date(r.published_at).toLocaleDateString(undefined, {
+                month: "short",
+                day: "numeric",
+                year: "numeric",
+              })
+            : "",
+        }));
+      if (parsed.length > 0) {
+        setReleases(parsed);
+      }
+    } catch {
+      /* offline or private repo: keep built-in release note */
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkForUpdates();
+  }, [checkForUpdates]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    function onPointerDown(e: PointerEvent) {
+      if (
+        notifMenuRef.current &&
+        !notifMenuRef.current.contains(e.target as Node)
+      ) {
+        setNotifOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setNotifOpen(false);
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [notifOpen]);
 
   useEffect(() => {
     if (!engine || engine.mode === "demo" || speedLimit === null) return;
@@ -748,6 +882,37 @@ export default function App() {
       }
     });
   }, [items, search, filter]);
+
+  async function toggleLaunchAtStartup() {
+    if (!isTauri()) return;
+    try {
+      const next = await invoke<boolean>("set_launch_at_startup", {
+        enabled: !launchAtStartup,
+      });
+      setLaunchAtStartup(next);
+    } catch (err) {
+      setRpcError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function openExternalUrl(target: string) {
+    if (isTauri()) {
+      void invoke("open_url", { url: target }).catch(() => {});
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  function toggleNotifications() {
+    setNotifOpen((open) => {
+      const next = !open;
+      if (next && releases[0]?.tag) {
+        setSeenReleaseTag(releases[0].tag);
+        window.localStorage.setItem(SEEN_RELEASE_KEY, releases[0].tag);
+      }
+      return next;
+    });
+  }
 
   function toggleMood() {
     setMood((prev) => {
@@ -990,6 +1155,11 @@ export default function App() {
   }
 
   const isSpeedLimited = Boolean(speedLimit && speedLimit > 0);
+  const latestRelease = releases[0] ?? BUILTIN_RELEASE;
+  const hasNewUpdate = compareSemver(latestRelease.tag, CURRENT_VERSION) > 0;
+  const hasUnreadNotif =
+    hasNewUpdate ||
+    (Boolean(latestRelease.tag) && seenReleaseTag !== latestRelease.tag);
   const currentFilterObj = FILTERS.find((f) => f.key === filter) ?? FILTERS[0];
   const folderShortName = downloadDir
     ? downloadDir.split(/[\\/]/).filter(Boolean).pop() || downloadDir
@@ -1068,6 +1238,21 @@ export default function App() {
           </nav>
 
           <div className="rail-bottom">
+            {isTauri() && (
+              <button
+                type="button"
+                className={launchAtStartup ? "rail-btn active" : "rail-btn"}
+                title={
+                  launchAtStartup
+                    ? "Start in tray with Windows: ON"
+                    : "Start in tray with Windows: OFF"
+                }
+                aria-label="Start in tray with Windows"
+                onClick={() => void toggleLaunchAtStartup()}
+              >
+                <StartupIcon />
+              </button>
+            )}
             <button
               type="button"
               className="rail-btn"
@@ -1131,6 +1316,70 @@ export default function App() {
                   onChange={(e) => setSearch(e.target.value)}
                   aria-label="Search downloads"
                 />
+              </div>
+
+              <div className="notif-wrap" ref={notifMenuRef}>
+                <button
+                  type="button"
+                  className="glass-pill notif-btn"
+                  title={
+                    hasNewUpdate
+                      ? `Update available: ${latestRelease.tag}`
+                      : "Updates & release notes"
+                  }
+                  aria-haspopup="dialog"
+                  aria-expanded={notifOpen}
+                  aria-label="Updates and notifications"
+                  onClick={toggleNotifications}
+                >
+                  <BellIcon />
+                  {hasUnreadNotif && <span className="notif-dot" aria-hidden="true" />}
+                </button>
+                {notifOpen && (
+                  <div className="notif-popover" role="dialog" aria-label="Updates and release notes">
+                    <div className="notif-head">
+                      <div>
+                        <div className="notif-title">What&apos;s New</div>
+                        <div className="notif-sub">Flux v{CURRENT_VERSION}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="notif-refresh"
+                        disabled={checkingUpdates}
+                        onClick={() => void checkForUpdates()}
+                      >
+                        {checkingUpdates ? "Checking…" : "Check updates"}
+                      </button>
+                    </div>
+
+                    {hasNewUpdate && (
+                      <div className="update-card">
+                        <div className="update-badge">Update available · {latestRelease.tag}</div>
+                        <div className="update-name">{latestRelease.name}</div>
+                        <button
+                          type="button"
+                          className="primary update-cta"
+                          onClick={() => openExternalUrl(latestRelease.url)}
+                        >
+                          Download {latestRelease.tag}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="release-list">
+                      {releases.map((rel) => (
+                        <div key={rel.tag} className="release-item">
+                          <div className="release-top">
+                            <span className="release-tag">{rel.tag}</span>
+                            {rel.date && <span className="release-date">{rel.date}</span>}
+                          </div>
+                          <div className="release-name">{rel.name}</div>
+                          <div className="release-body">{rel.body}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="limit-wrap" ref={limitMenuRef}>
