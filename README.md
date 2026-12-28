@@ -16,11 +16,9 @@ download engine under the hood.
 Grab the latest installer or portable zip from
 [GitHub Releases](../../releases).
 
-- **Installer** (`Flux_*_x64-setup.exe`) — recommended.
-- **Portable** (`flux-portable-windows-x64.zip`) — unzip anywhere and run
-  `Flux.exe`. Keep `aria2c.exe` next to it.
-- **Browser Extension** (`flux-chrome-extension.zip`, also included inside the
-  portable zip as `extension/`) — optional Chrome / Edge / Brave integration.
+- **Installer** (`Flux-Setup.exe`) — recommended (includes the browser extension inside!).
+- **Portable** (`Flux-Portable.zip`) — unzip anywhere and run `Flux.exe`. Keep `aria2c.exe` next to it.
+- **Browser Extension** (`Flux-Extension.zip`, already bundled inside `Flux-Setup.exe` and `Flux-Portable.zip`).
 
 Flux is not code-signed yet, so Windows SmartScreen may warn on first run.
 Choose **More info → Run anyway** if you trust the download source.
@@ -51,10 +49,11 @@ Choose **More info → Run anyway** if you trust the download source.
 
 ## Browser Extension Setup (Chrome / Edge / Brave)
 
-1. Unzip `flux-chrome-extension.zip` (or use the `extension/` folder inside the repo / portable zip).
-2. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
-3. Click **Load unpacked** and select the `extension` folder.
-4. Keep **Flux** open — the extension connects automatically over `127.0.0.1:46890` (restricted to browser extensions only).
+Just click the **puzzle icon (🧩)** in Flux's left bar for the built-in 3-step guide:
+
+1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode** (top-right).
+2. In Flux, click **Open Extension Folder** — Windows Explorer opens with the `extension` folder already highlighted.
+3. **Drag & drop** that `extension` folder straight onto the Chrome extensions page — Flux immediately shows **Connected ✓**!
 
 ## Tech stack
 

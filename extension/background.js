@@ -256,10 +256,13 @@ function setupContextMenus() {
 
 chrome.runtime.onInstalled.addListener(() => {
   setupContextMenus();
+  // Immediately ping Flux so the in-app setup modal lights up "Connected ✓".
+  void checkFluxHealth(false);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
+  void checkFluxHealth(false);
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

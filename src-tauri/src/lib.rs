@@ -317,7 +317,7 @@ struct Aria2State {
     shutdown_done: AtomicBool,
 }
 
-/// Window/tray coordination state, updated by the frontend.
+/// Window/tray coordination state, updated by the frontend & extension bridge.
 struct AppState {
     /// True while at least one download is active or waiting. The frontend
     /// keeps this current so the close handler knows whether to ask.
@@ -325,6 +325,15 @@ struct AppState {
     /// True once a full quit is in progress, so the close handler lets the
     /// window close instead of intercepting it again.
     quitting: AtomicBool,
+    /// True once the browser extension has talked to our localhost bridge in
+    /// this session (powers the live "Extension connected ✓" indicator).
+    extension_connected: AtomicBool,
+}
+
+#[derive(Serialize)]
+struct ExtensionStatus {
+    connected: bool,
+    path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -622,6 +631,58 @@ fn set_launch_at_startup(enabled: bool) -> Result<bool, String> {
     {
         let _ = enabled;
         Ok(false)
+    }
+}
+
+fn resolve_extension_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("extension"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("extension"));
+        }
+    }
+    candidates.push(PathBuf::from("extension"));
+    candidates.push(PathBuf::from("../extension"));
+
+    for c in candidates {
+        if c.join("manifest.json").exists() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn get_extension_status(app: tauri::AppHandle, state: State<'_, AppState>) -> ExtensionStatus {
+    ExtensionStatus {
+        connected: state.extension_connected.load(Ordering::SeqCst),
+        path: resolve_extension_dir(&app).map(|p| p.to_string_lossy().into_owned()),
+    }
+}
+
+/// Opens Windows Explorer with the bundled `extension` folder highlighted,
+/// ready for 1-step Drag & Drop onto `chrome://extensions`.
+#[tauri::command]
+fn open_extension_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let Some(dir) = resolve_extension_dir(&app) else {
+        return Err("Extension folder was not found next to Flux.".into());
+    };
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Err("Opening Explorer is only supported on Windows.".into())
     }
 }
 
@@ -1678,6 +1739,15 @@ fn handle_bridge_connection(
         return;
     }
 
+    // Mark the browser extension as connected and notify the UI immediately.
+    if let Some(state) = app.try_state::<AppState>() {
+        if !state.extension_connected.swap(true, Ordering::SeqCst) {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.emit("flux://extension-connected", ());
+            }
+        }
+    }
+
     if method == "GET" && path == "/api/health" {
         write_bridge_response(
             &mut stream,
@@ -1939,6 +2009,8 @@ pub fn run() {
             open_file,
             open_url,
             open_folder,
+            get_extension_status,
+            open_extension_folder,
             get_launch_at_startup,
             set_launch_at_startup,
             set_downloads_active,
@@ -2027,6 +2099,7 @@ pub fn run() {
             handle.manage(AppState {
                 downloads_active: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
+                extension_connected: AtomicBool::new(false),
             });
 
             // Clicking a completion toast brings Flux back from the tray.

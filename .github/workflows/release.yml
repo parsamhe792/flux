@@ -80,14 +80,16 @@ jobs:
           Copy-Item aria2c.exe portable/Flux/aria2c.exe
           Copy-Item src-tauri/icons/icon.ico portable/Flux/Flux.ico
           Copy-Item -Recurse extension portable/Flux/extension
-          Compress-Archive -Path portable/Flux -DestinationPath release-artifacts/flux-portable-windows-x64.zip
-          Compress-Archive -Path extension -DestinationPath release-artifacts/flux-chrome-extension.zip
-          Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe release-artifacts/
+          Compress-Archive -Path portable/Flux -DestinationPath release-artifacts/Flux-Portable.zip
+          Compress-Archive -Path extension -DestinationPath release-artifacts/Flux-Extension.zip
+          $setup = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "NSIS installer not found" }
+          Copy-Item $setup.FullName release-artifacts/Flux-Setup.exe
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: flux-windows
+          name: Flux-Windows
           path: release-artifacts/*
 
       - name: Publish GitHub Release

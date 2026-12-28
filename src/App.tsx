@@ -252,6 +252,14 @@ function StartupIcon() {
   );
 }
 
+function PuzzleIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10 4.5a2 2 0 1 1 4 0v1.5h3a2 2 0 0 1 2 2v3h-1.5a2 2 0 1 0 0 4H19v3a2 2 0 0 1-2 2h-3v-1.5a2 2 0 1 0-4 0V20H7a2 2 0 0 1-2-2v-3h1.5a2 2 0 1 0 0-4H5V8a2 2 0 0 1 2-2h3V4.5Z" />
+    </svg>
+  );
+}
+
 function WindowCloseGlyph() {
   return (
     <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round">
@@ -521,6 +529,10 @@ export default function App() {
   const [customError, setCustomError] = useState<string | null>(null);
   const [downloadDir, setDownloadDir] = useState<string>("");
   const [launchAtStartup, setLaunchAtStartup] = useState(false);
+  const [extModalOpen, setExtModalOpen] = useState(false);
+  const [extConnected, setExtConnected] = useState(false);
+  const [extPath, setExtPath] = useState<string | null>(null);
+  const [extCopied, setExtCopied] = useState<"url" | "path" | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [releases, setReleases] = useState<ReleaseNote[]>([BUILTIN_RELEASE]);
@@ -601,6 +613,16 @@ export default function App() {
     void invoke<boolean>("get_launch_at_startup")
       .then((enabled) => {
         if (!cancelled) setLaunchAtStartup(enabled);
+      })
+      .catch(() => {});
+    void invoke<{ connected: boolean; path: string | null }>(
+      "get_extension_status",
+    )
+      .then((st) => {
+        if (!cancelled) {
+          setExtConnected(st.connected);
+          setExtPath(st.path);
+        }
       })
       .catch(() => {});
     return () => {
@@ -823,6 +845,7 @@ export default function App() {
       listen("flux://close-requested", () => setClosePrompt(true)),
       listen("flux://window-shown", () => void refresh()),
       listen("flux://download-added", () => void refresh()),
+      listen("flux://extension-connected", () => setExtConnected(true)),
     ];
     return () => {
       for (const p of unlisteners) void p.then((unlisten) => unlisten());
@@ -882,6 +905,41 @@ export default function App() {
       }
     });
   }, [items, search, filter]);
+
+  function copyExtText(kind: "url" | "path", text: string) {
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setExtCopied(kind);
+        setTimeout(() => {
+          setExtCopied((curr) => (curr === kind ? null : curr));
+        }, 1800);
+      })
+      .catch(() => {});
+  }
+
+  async function openBundledExtensionFolder() {
+    if (!isTauri()) return;
+    try {
+      await invoke("open_extension_folder");
+    } catch (err) {
+      setRpcError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function openExtModal() {
+    setExtModalOpen(true);
+    if (isTauri()) {
+      void invoke<{ connected: boolean; path: string | null }>(
+        "get_extension_status",
+      )
+        .then((st) => {
+          setExtConnected(st.connected);
+          setExtPath(st.path);
+        })
+        .catch(() => {});
+    }
+  }
 
   async function toggleLaunchAtStartup() {
     if (!isTauri()) return;
@@ -1238,6 +1296,20 @@ export default function App() {
           </nav>
 
           <div className="rail-bottom">
+            <button
+              type="button"
+              className="rail-btn"
+              title={
+                extConnected
+                  ? "Browser Extension: Connected"
+                  : "Connect Browser Extension (Chrome / Edge / Brave)"
+              }
+              aria-label="Browser Extension setup"
+              onClick={openExtModal}
+            >
+              <PuzzleIcon />
+              {extConnected && <span className="rail-dot-ok" aria-hidden="true" />}
+            </button>
             {isTauri() && (
               <button
                 type="button"
@@ -1704,6 +1776,100 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {extModalOpen && (
+        <div
+          className="overlay"
+          onClick={() => setExtModalOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setExtModalOpen(false);
+          }}
+        >
+          <div
+            className="modal ext-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Connect Browser Extension"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ext-head">
+              <h2>Connect Browser Extension</h2>
+              <span
+                className={
+                  extConnected ? "ext-status ext-status-ok" : "ext-status"
+                }
+              >
+                <span className="ext-status-dot" aria-hidden="true" />
+                {extConnected ? "Connected ✓" : "Waiting for browser"}
+              </span>
+            </div>
+            <p className="ext-lead">
+              Works in Chrome, Edge, and Brave — catch downloads, right-click
+              links, and download direct web videos in 3 quick steps:
+            </p>
+
+            <ol className="ext-steps">
+              <li>
+                <div className="ext-step-text">
+                  <strong>Open Extensions</strong> in your browser and turn on{" "}
+                  <strong>Developer mode</strong> (top-right switch).
+                </div>
+                <button
+                  type="button"
+                  className="ext-step-btn"
+                  onClick={() => copyExtText("url", "chrome://extensions")}
+                >
+                  {extCopied === "url" ? "Copied ✓" : "Copy chrome://extensions"}
+                </button>
+              </li>
+
+              <li>
+                <div className="ext-step-text">
+                  <strong>Open the ready extension folder</strong> — Flux already
+                  included it for you (nothing to unzip).
+                </div>
+                <div className="ext-btn-row">
+                  <button
+                    type="button"
+                    className="primary ext-step-btn"
+                    disabled={!isTauri()}
+                    onClick={() => void openBundledExtensionFolder()}
+                  >
+                    Open Extension Folder
+                  </button>
+                  {extPath && (
+                    <button
+                      type="button"
+                      className="ext-step-btn"
+                      onClick={() => copyExtText("path", extPath)}
+                    >
+                      {extCopied === "path" ? "Path copied ✓" : "Copy path"}
+                    </button>
+                  )}
+                </div>
+              </li>
+
+              <li>
+                <div className="ext-step-text">
+                  <strong>Drag &amp; drop</strong> the highlighted{" "}
+                  <code>extension</code> folder straight onto the Chrome
+                  extensions page — done!
+                </div>
+              </li>
+            </ol>
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="primary"
+                onClick={() => setExtModalOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {cancelTarget && (
         <div
