@@ -264,13 +264,16 @@ export class Aria2Client {
     };
   }
 
-  addUri(uri: string): Promise<string> {
-    const options = { ...SEGMENT_OPTIONS };
+  addUri(uri: string, dir?: string): Promise<string> {
+    const options: Record<string, string> = { ...SEGMENT_OPTIONS };
+    if (dir && dir.trim()) {
+      options.dir = dir.trim();
+    }
     const name = fileNameFromUri(uri);
     // Only pin the output name when the URL clearly carries one; otherwise
     // let aria2 honour the server's Content-Disposition filename.
     if (/\.[A-Za-z0-9]{1,10}$/.test(name)) {
-      (options as Record<string, string>).out = name;
+      options.out = name;
     }
     return this.call<string>("aria2.addUri", [[uri], options]);
   }

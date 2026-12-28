@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Flux Download Manager",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAr/X1NjkyiCXCyiMUBWUyph7ou//KlAB3aFwALN2Y2RnL7lZAdeTqDTwYfgIu9uXn5Reert1cDMCqewVV3Gc1uhH/agzAxmYBgOHaxYrFS71EYfnTW9Gvnec5apvbJwlZ9KsRyRD2Mq2XwU5kadGCOJqv84qMQT842qlDpISWaBLy9VcNu/00+4P2C+xARbzpy9dxjaLynHIKa6zctPjBxC8LqXpBSlE1fw1MvDUG2ZziqA5WHh3/Bs8P1SqbkvgcKGjVOIYSLwSq95D5kBSTBkepvCjmjyYS0VsEh4TmKrOdUNs7ZmOnEcCyxqkqrj/OQh7mfGOeomq4/jCGc15DvwIDAQAB",
   "description": "Manage Flux downloads right inside Chrome — auto-catch browser downloads, right-click menu, and floating glass video button.",
   "icons": {

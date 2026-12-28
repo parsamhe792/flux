@@ -352,6 +352,98 @@ kbd {
   gap: 6px;
   align-items: center;
 }
+.folder-menu-wrap {
+  position: relative;
+}
+.folder-popover {
+  position: absolute;
+  left: calc(100% + 14px);
+  bottom: 0;
+  width: 274px;
+  background: rgba(24, 27, 36, 0.94);
+  backdrop-filter: blur(28px) saturate(1.3);
+  -webkit-backdrop-filter: blur(28px) saturate(1.3);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  box-shadow: var(--specular), 0 24px 60px rgba(0, 0, 0, 0.6);
+  padding: 12px 14px;
+  z-index: 70;
+  text-align: left;
+}
+.folder-path {
+  font-size: 11.5px;
+  color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  word-break: break-all;
+  line-height: 1.4;
+}
+.folder-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.folder-action-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+.sort-toggle-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+  cursor: pointer;
+}
+.sort-toggle-row input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.sort-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.sort-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.mini-switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+  transition: background 0.18s ease;
+}
+.mini-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s ease;
+}
+.sort-toggle-row input:checked + .mini-switch {
+  background: var(--brand);
+}
+.sort-toggle-row input:checked + .mini-switch::after {
+  transform: translateX(15px);
+}
 
 .rail-btn {
   position: relative;
@@ -1518,6 +1610,7 @@ kbd {
 }
 .mood-light .limit-popover,
 .mood-light .notif-popover,
+.mood-light .folder-popover,
 .mood-light .modal {
   background: rgba(245, 249, 255, 0.88);
   backdrop-filter: blur(30px) saturate(1.3);
@@ -1526,6 +1619,13 @@ kbd {
   box-shadow:
     inset 0 1px 1px #ffffff,
     0 22px 54px rgba(24, 48, 76, 0.16);
+}
+.mood-light .folder-path {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(24, 48, 76, 0.1);
+}
+.mood-light .mini-switch {
+  background: rgba(24, 48, 76, 0.18);
 }
 .mood-light .release-item {
   background: rgba(255, 255, 255, 0.62);

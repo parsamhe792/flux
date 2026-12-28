@@ -357,13 +357,29 @@ fn get_aria2_rpc(state: State<'_, Aria2State>) -> RpcInfo {
 /// replacing the portable folder.
 const MAX_SPEED_LIMIT_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB/s sanity cap
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
     #[serde(default)]
     speed_limit_bytes: u64,
     #[serde(default)]
     download_dir: Option<String>,
+    #[serde(default = "default_true")]
+    sort_by_category: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            speed_limit_bytes: 0,
+            download_dir: None,
+            sort_by_category: true,
+        }
+    }
 }
 
 fn settings_file(app: &tauri::AppHandle) -> PathBuf {
@@ -441,6 +457,94 @@ fn set_speed_limit(limit_bytes: u64, app: tauri::AppHandle) -> Result<(), String
     write_settings(&path, &settings)
 }
 
+fn category_subfolder_for_name(raw: &str) -> Option<&'static str> {
+    let no_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    let base = no_query.rsplit(['/', '\\']).next().unwrap_or(no_query);
+    let ext = base.rsplit_once('.')?.1.trim().to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v" | "wmv" | "flv" => Some("Video"),
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => Some("Compressed"),
+        "exe" | "msi" | "dmg" | "iso" | "apk" | "deb" | "rpm" | "bin" => Some("Programs"),
+        "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" => Some("Music"),
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "epub" => {
+            Some("Documents")
+        }
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "ico" => Some("Images"),
+        _ => None,
+    }
+}
+
+fn target_dir_for_download(app: &tauri::AppHandle, filename_or_url: &str) -> PathBuf {
+    let base = effective_download_dir(app);
+    let settings = read_settings(&settings_file(app));
+    if settings.sort_by_category {
+        if let Some(sub) = category_subfolder_for_name(filename_or_url) {
+            let sub_dir = base.join(sub);
+            if std::fs::create_dir_all(&sub_dir).is_ok() {
+                return sub_dir;
+            }
+        }
+    }
+    base
+}
+
+#[cfg(windows)]
+fn normalize_win_path(p: &PathBuf) -> String {
+    let s = p.to_string_lossy().replace('/', "\\").replace('"', "");
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        let mut cleaned = String::from(r"\\");
+        let mut prev_sep = false;
+        for ch in rest.chars() {
+            if ch == '\\' {
+                if !prev_sep {
+                    cleaned.push(ch);
+                }
+                prev_sep = true;
+            } else {
+                cleaned.push(ch);
+                prev_sep = false;
+            }
+        }
+        cleaned
+    } else {
+        let mut cleaned = String::with_capacity(s.len());
+        let mut prev_sep = false;
+        for ch in s.chars() {
+            if ch == '\\' {
+                if !prev_sep {
+                    cleaned.push(ch);
+                }
+                prev_sep = true;
+            } else {
+                cleaned.push(ch);
+                prev_sep = false;
+            }
+        }
+        cleaned
+    }
+}
+
+#[tauri::command]
+fn get_sort_by_category(app: tauri::AppHandle) -> bool {
+    read_settings(&settings_file(&app)).sort_by_category
+}
+
+#[tauri::command]
+fn set_sort_by_category(enabled: bool, app: tauri::AppHandle) -> Result<bool, String> {
+    let path = settings_file(&app);
+    let mut settings = read_settings(&path);
+    settings.sort_by_category = enabled;
+    write_settings(&path, &settings)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn resolve_download_dir_for_url(url: String, app: tauri::AppHandle) -> String {
+    target_dir_for_download(&app, &url)
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[tauri::command]
 fn get_download_dir(app: tauri::AppHandle) -> String {
     effective_download_dir(&app).to_string_lossy().into_owned()
@@ -509,7 +613,11 @@ async fn pick_download_dir(app: tauri::AppHandle) -> Result<Option<String>, Stri
 
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
-    let target = PathBuf::from(path.trim());
+    #[cfg(windows)]
+    let normalized = normalize_win_path(&PathBuf::from(path.trim()));
+    #[cfg(not(windows))]
+    let normalized = path.trim().to_string();
+    let target = PathBuf::from(&normalized);
     if !target.exists() {
         return Err("File no longer exists on disk.".into());
     }
@@ -526,12 +634,8 @@ fn open_file(path: String) -> Result<(), String> {
                 n_show_cmd: i32,
             ) -> isize;
         }
-        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
-        let file: Vec<u16> = target
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let op = win_reg::to_wide("open");
+        let file = win_reg::to_wide(&normalized);
         let res = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -672,9 +776,10 @@ fn open_extension_folder(app: tauri::AppHandle) -> Result<(), String> {
     };
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        let win_path = normalize_win_path(&dir);
         std::process::Command::new("explorer.exe")
-            .arg("/select,")
-            .arg(&dir)
+            .raw_arg(format!("/select,\"{win_path}\""))
             .spawn()
             .map_err(|e| format!("Could not open Explorer: {e}"))?;
         Ok(())
@@ -898,17 +1003,38 @@ async fn download_and_install_update(
 
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
-    let target = PathBuf::from(path.trim());
+    #[cfg(windows)]
+    let normalized = normalize_win_path(&PathBuf::from(path.trim()));
+    #[cfg(not(windows))]
+    let normalized = path.trim().to_string();
+    let target = PathBuf::from(&normalized);
     if !target.exists() {
+        // If the exact file was moved/renamed, try opening its parent folder.
+        if let Some(parent) = target.parent() {
+            if parent.exists() {
+                #[cfg(windows)]
+                {
+                    let parent_win = normalize_win_path(&parent.to_path_buf());
+                    std::process::Command::new("explorer.exe")
+                        .arg(&parent_win)
+                        .spawn()
+                        .map_err(|e| format!("Could not open Explorer: {e}"))?;
+                    return Ok(());
+                }
+            }
+        }
         return Err("Folder or file no longer exists on disk.".into());
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("explorer.exe");
         if target.is_file() {
-            cmd.arg("/select,").arg(&target);
+            // explorer.exe requires pure backslashes and NO space after /select,
+            // otherwise it silently falls back to opening Desktop/Documents.
+            cmd.raw_arg(format!("/select,\"{normalized}\""));
         } else {
-            cmd.arg(&target);
+            cmd.arg(&normalized);
         }
         cmd.spawn()
             .map_err(|e| format!("Could not open Explorer: {e}"))?;
@@ -1963,7 +2089,7 @@ fn handle_bridge_connection(
             &mut stream,
             "200 OK",
             origin,
-            r#"{"ok":true,"app":"Flux","version":"0.1.0"}"#,
+            r#"{"ok":true,"app":"Flux","version":"0.1.1"}"#,
         );
         return;
     }
@@ -2090,11 +2216,18 @@ fn handle_bridge_connection(
         opts.insert("continue".into(), serde_json::Value::String("true".into()));
         opts.insert("pause".into(), serde_json::Value::String("false".into()));
 
-        if let Some(name) = req
+        let clean_name = req
             .filename
             .as_deref()
-            .and_then(sanitize_extension_filename)
-        {
+            .and_then(sanitize_extension_filename);
+        let dir_hint = clean_name.as_deref().unwrap_or(url);
+        let target_dir = target_dir_for_download(app, dir_hint);
+        opts.insert(
+            "dir".into(),
+            serde_json::Value::String(target_dir.to_string_lossy().into_owned()),
+        );
+
+        if let Some(name) = clean_name {
             opts.insert("out".into(), serde_json::Value::String(name));
         }
         if let Some(referer) = req
@@ -2216,6 +2349,9 @@ pub fn run() {
             get_download_dir,
             set_download_dir,
             pick_download_dir,
+            get_sort_by_category,
+            set_sort_by_category,
+            resolve_download_dir_for_url,
             open_file,
             open_url,
             open_folder,

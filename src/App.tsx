@@ -45,7 +45,7 @@ const THEME_STORAGE_KEY = "flux.themeMood";
 const SEEN_RELEASE_KEY = "flux.seenReleaseTag";
 const EXT_DISMISSED_KEY = "flux.extHintDismissed";
 const EXT_CONNECTED_BEFORE_KEY = "flux.extEverConnected";
-const CURRENT_VERSION = "0.1.0";
+const CURRENT_VERSION = "0.1.1";
 const RELEASES_API_URL =
   "https://api.github.com/repos/parsamhe792/flux/releases?per_page=4";
 const RELEASES_PAGE_URL = "https://github.com/parsamhe792/flux/releases";
@@ -67,12 +67,11 @@ function extractSetupSha256(body: string): string | undefined {
 
 const BUILTIN_RELEASE: ReleaseNote = {
   tag: `v${CURRENT_VERSION}`,
-  name: "Flux v0.1.0 — Initial Beta",
+  name: "Flux v0.1.1",
   body: [
-    "• 8-connection segmented downloads powered by aria2",
-    "• Liquid Glass UI (Dark Midnight & Light Icy Alpine)",
-    "• Chrome / Edge / Brave extension with in-popup manager & video button",
-    "• Automatic VPN / Windows system proxy sync & 1-click updates",
+    "• Fixed 'Show in folder' on Windows so it opens the exact folder and selects the file",
+    "• Auto-sort downloads into subfolders by type (Video, Compressed, Programs, Music, Documents, Images) with a toggle",
+    "• 1-click SHA256-verified in-app updates & Chrome/Edge/Brave extension integration",
   ].join("\n"),
   url: RELEASES_PAGE_URL,
   date: "Current version",
@@ -537,6 +536,8 @@ export default function App() {
   const [customUnit, setCustomUnit] = useState<"KB" | "MB">("KB");
   const [customError, setCustomError] = useState<string | null>(null);
   const [downloadDir, setDownloadDir] = useState<string>("");
+  const [sortByCategory, setSortByCategory] = useState(true);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [launchAtStartup, setLaunchAtStartup] = useState(false);
   const [extModalOpen, setExtModalOpen] = useState(false);
   const [extConnected, setExtConnected] = useState(false);
@@ -575,6 +576,7 @@ export default function App() {
   const clientRef = useRef<Aria2Client | null>(null);
   const limitMenuRef = useRef<HTMLDivElement | null>(null);
   const notifMenuRef = useRef<HTMLDivElement | null>(null);
+  const folderMenuRef = useRef<HTMLDivElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const limitAppliedForEngineRef = useRef(false);
   const safeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -630,6 +632,11 @@ export default function App() {
     void invoke<string>("get_download_dir")
       .then((dir) => {
         if (!cancelled) setDownloadDir(dir);
+      })
+      .catch(() => {});
+    void invoke<boolean>("get_sort_by_category")
+      .then((enabled) => {
+        if (!cancelled) setSortByCategory(enabled);
       })
       .catch(() => {});
     void invoke<boolean>("get_launch_at_startup")
@@ -735,6 +742,27 @@ export default function App() {
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [notifOpen]);
+
+  useEffect(() => {
+    if (!folderMenuOpen) return;
+    function onPointerDown(e: PointerEvent) {
+      if (
+        folderMenuRef.current &&
+        !folderMenuRef.current.contains(e.target as Node)
+      ) {
+        setFolderMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setFolderMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [folderMenuOpen]);
 
   useEffect(() => {
     if (!engine || engine.mode === "demo" || speedLimit === null) return;
@@ -1075,7 +1103,13 @@ export default function App() {
       return;
     }
     try {
-      await clientRef.current?.addUri(value);
+      let targetDir: string | undefined;
+      if (isTauri()) {
+        targetDir = await invoke<string>("resolve_download_dir_for_url", {
+          url: value,
+        }).catch(() => undefined);
+      }
+      await clientRef.current?.addUri(value, targetDir);
       setUrl("");
       await refresh();
     } catch (err) {
@@ -1178,9 +1212,40 @@ export default function App() {
       return;
     }
     void act(async (c) => {
-      await c.addUri(item.uri);
+      let targetDir: string | undefined;
+      if (isTauri()) {
+        targetDir = await invoke<string>("resolve_download_dir_for_url", {
+          url: item.uri,
+        }).catch(() => undefined);
+      }
+      await c.addUri(item.uri, targetDir);
       await c.removeDownloadResult(item.gid).catch(() => {});
     }, item.gid);
+  }
+
+  async function toggleSortByCategory() {
+    if (!isTauri()) {
+      setSortByCategory((v) => !v);
+      return;
+    }
+    try {
+      const next = await invoke<boolean>("set_sort_by_category", {
+        enabled: !sortByCategory,
+      });
+      setSortByCategory(next);
+    } catch (err) {
+      setRpcError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function openRootDownloadFolder() {
+    if (!isTauri() || !downloadDir) return;
+    try {
+      await invoke("open_folder", { path: downloadDir });
+      setFolderMenuOpen(false);
+    } catch (err) {
+      setRpcError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function chooseDownloadFolder() {
@@ -1194,6 +1259,7 @@ export default function App() {
         await clientRef.current.setGlobalDownloadDir(saved);
       }
       setRpcError(null);
+      setFolderMenuOpen(false);
     } catch (err) {
       setRpcError(
         `Could not change download folder: ${err instanceof Error ? err.message : String(err)}`,
@@ -1411,20 +1477,67 @@ export default function App() {
             >
               {mood === "dark" ? <SunIcon /> : <MoonIcon />}
             </button>
-            <button
-              type="button"
-              className="rail-btn"
-              disabled={!isTauri()}
-              title={
-                downloadDir
-                  ? `Download folder: ${downloadDir}`
-                  : `Download folder: ${folderShortName}`
-              }
-              aria-label="Choose download folder"
-              onClick={() => void chooseDownloadFolder()}
-            >
-              <FolderIcon />
-            </button>
+            <div className="folder-menu-wrap" ref={folderMenuRef}>
+              <button
+                type="button"
+                className={folderMenuOpen ? "rail-btn active" : "rail-btn"}
+                title={
+                  downloadDir
+                    ? `Download folder: ${downloadDir}`
+                    : `Download folder: ${folderShortName}`
+                }
+                aria-label="Download folder & sorting settings"
+                aria-haspopup="dialog"
+                aria-expanded={folderMenuOpen}
+                onClick={() => setFolderMenuOpen((open) => !open)}
+              >
+                <FolderIcon />
+              </button>
+              {folderMenuOpen && (
+                <div
+                  className="folder-popover"
+                  role="dialog"
+                  aria-label="Download folder settings"
+                >
+                  <div className="limit-title">Download folder</div>
+                  <div className="folder-path" title={downloadDir || folderShortName}>
+                    {downloadDir || folderShortName}
+                  </div>
+                  <div className="folder-actions">
+                    <button
+                      type="button"
+                      className="primary folder-action-btn"
+                      disabled={!isTauri()}
+                      onClick={() => void chooseDownloadFolder()}
+                    >
+                      Change folder…
+                    </button>
+                    <button
+                      type="button"
+                      className="folder-action-btn"
+                      disabled={!isTauri() || !downloadDir}
+                      onClick={() => void openRootDownloadFolder()}
+                    >
+                      Open
+                    </button>
+                  </div>
+                  <label className="sort-toggle-row">
+                    <div>
+                      <div className="sort-title">Sort into subfolders</div>
+                      <div className="sort-sub">
+                        Video, Compressed, Programs, Music, Documents, Images
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={sortByCategory}
+                      onChange={() => void toggleSortByCategory()}
+                    />
+                    <span className="mini-switch" aria-hidden="true" />
+                  </label>
+                </div>
+              )}
+            </div>
           </div>
         </aside>
 
