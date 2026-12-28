@@ -265,6 +265,17 @@ chrome.runtime.onStartup.addListener(() => {
   void checkFluxHealth(false);
 });
 
+// Gently notify Flux that the extension is installed whenever the user switches
+// tabs (throttled to once every 30s) so Flux's green status dot lights up even
+// when Flux is opened after Chrome was already running.
+let lastAutoPing = 0;
+chrome.tabs?.onActivated?.addListener(() => {
+  const now = Date.now();
+  if (now - lastAutoPing < 30000) return;
+  lastAutoPing = now;
+  void checkFluxHealth(false);
+});
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== "flux-download") return;
   const targetUrl = info.linkUrl || info.srcUrl;

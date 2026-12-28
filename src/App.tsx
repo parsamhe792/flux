@@ -43,6 +43,8 @@ const STATUS_LABEL: Record<DownloadStatus, string> = {
 
 const THEME_STORAGE_KEY = "flux.themeMood";
 const SEEN_RELEASE_KEY = "flux.seenReleaseTag";
+const EXT_DISMISSED_KEY = "flux.extHintDismissed";
+const EXT_CONNECTED_BEFORE_KEY = "flux.extEverConnected";
 const CURRENT_VERSION = "0.1.0";
 const RELEASES_API_URL =
   "https://api.github.com/repos/parsamhe792/flux/releases?per_page=4";
@@ -54,6 +56,13 @@ interface ReleaseNote {
   body: string;
   url: string;
   date: string;
+  setupUrl?: string;
+  setupSha256?: string;
+}
+
+function extractSetupSha256(body: string): string | undefined {
+  const m = body.match(/Flux-Setup\.exe\s+SHA256:\s*`?([a-fA-F0-9]{64})`?/i);
+  return m ? m[1].toLowerCase() : undefined;
 }
 
 const BUILTIN_RELEASE: ReleaseNote = {
@@ -63,7 +72,7 @@ const BUILTIN_RELEASE: ReleaseNote = {
     "• 8-connection segmented downloads powered by aria2",
     "• Liquid Glass UI (Dark Midnight & Light Icy Alpine)",
     "• Chrome / Edge / Brave extension with in-popup manager & video button",
-    "• Automatic VPN / Windows system proxy sync & instant tray close",
+    "• Automatic VPN / Windows system proxy sync & 1-click updates",
   ].join("\n"),
   url: RELEASES_PAGE_URL,
   date: "Current version",
@@ -531,10 +540,23 @@ export default function App() {
   const [launchAtStartup, setLaunchAtStartup] = useState(false);
   const [extModalOpen, setExtModalOpen] = useState(false);
   const [extConnected, setExtConnected] = useState(false);
+  const [extEverConnected, setExtEverConnected] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(EXT_CONNECTED_BEFORE_KEY) === "1";
+  });
+  const [extHintDismissed, setExtHintDismissed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(EXT_DISMISSED_KEY) === "1";
+  });
   const [extPath, setExtPath] = useState<string | null>(null);
   const [extCopied, setExtCopied] = useState<"url" | "path" | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updatingState, setUpdatingState] = useState<{
+    percent: number;
+    stage: string;
+  } | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [releases, setReleases] = useState<ReleaseNote[]>([BUILTIN_RELEASE]);
   const [seenReleaseTag, setSeenReleaseTag] = useState<string>(() => {
     if (typeof window === "undefined") return "";
@@ -621,6 +643,10 @@ export default function App() {
       .then((st) => {
         if (!cancelled) {
           setExtConnected(st.connected);
+          if (st.connected) {
+            setExtEverConnected(true);
+            window.localStorage.setItem(EXT_CONNECTED_BEFORE_KEY, "1");
+          }
           setExtPath(st.path);
         }
       })
@@ -644,22 +670,37 @@ export default function App() {
         html_url?: string;
         published_at?: string;
         draft?: boolean;
+        assets?: { name?: string; browser_download_url?: string }[];
       }[];
       const parsed: ReleaseNote[] = raw
         .filter((r) => !r.draft && r.tag_name)
-        .map((r) => ({
-          tag: r.tag_name!,
-          name: r.name || r.tag_name!,
-          body: (r.body || "Bug fixes and improvements.").trim(),
-          url: r.html_url || RELEASES_PAGE_URL,
-          date: r.published_at
-            ? new Date(r.published_at).toLocaleDateString(undefined, {
-                month: "short",
-                day: "numeric",
-                year: "numeric",
-              })
-            : "",
-        }));
+        .map((r) => {
+          const bodyText = (r.body || "Bug fixes and improvements.").trim();
+          const setupAsset = r.assets?.find(
+            (a) =>
+              a.name &&
+              /^flux.*setup\.exe$/i.test(a.name) &&
+              a.browser_download_url,
+          );
+          return {
+            tag: r.tag_name!,
+            name: r.name || r.tag_name!,
+            body: bodyText
+              .replace(/\n*<!--[\s\S]*?-->/g, "")
+              .replace(/\n*Flux-Setup\.exe\s+SHA256:.*$/im, "")
+              .trim(),
+            url: r.html_url || RELEASES_PAGE_URL,
+            setupUrl: setupAsset?.browser_download_url,
+            setupSha256: extractSetupSha256(bodyText),
+            date: r.published_at
+              ? new Date(r.published_at).toLocaleDateString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  year: "numeric",
+                })
+              : "",
+          };
+        });
       if (parsed.length > 0) {
         setReleases(parsed);
       }
@@ -845,7 +886,17 @@ export default function App() {
       listen("flux://close-requested", () => setClosePrompt(true)),
       listen("flux://window-shown", () => void refresh()),
       listen("flux://download-added", () => void refresh()),
-      listen("flux://extension-connected", () => setExtConnected(true)),
+      listen("flux://extension-connected", () => {
+        setExtConnected(true);
+        setExtEverConnected(true);
+        window.localStorage.setItem(EXT_CONNECTED_BEFORE_KEY, "1");
+      }),
+      listen<{ percent: number; stage: string }>(
+        "flux://update-progress",
+        (ev) => {
+          setUpdatingState(ev.payload);
+        },
+      ),
     ];
     return () => {
       for (const p of unlisteners) void p.then((unlisten) => unlisten());
@@ -924,6 +975,29 @@ export default function App() {
       await invoke("open_extension_folder");
     } catch (err) {
       setRpcError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function dismissExtHint() {
+    setExtHintDismissed(true);
+    window.localStorage.setItem(EXT_DISMISSED_KEY, "1");
+  }
+
+  async function installUpdateNow(rel: ReleaseNote) {
+    if (!isTauri() || !rel.setupUrl) {
+      openExternalUrl(rel.url);
+      return;
+    }
+    setUpdateError(null);
+    setUpdatingState({ percent: 0, stage: "Starting update…" });
+    try {
+      await invoke("download_and_install_update", {
+        url: rel.setupUrl,
+        expectedSha256: rel.setupSha256 ?? null,
+      });
+    } catch (err) {
+      setUpdatingState(null);
+      setUpdateError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1302,13 +1376,16 @@ export default function App() {
               title={
                 extConnected
                   ? "Browser Extension: Connected"
-                  : "Connect Browser Extension (Chrome / Edge / Brave)"
+                  : "Browser Extension not connected — click to set up"
               }
               aria-label="Browser Extension setup"
               onClick={openExtModal}
             >
               <PuzzleIcon />
-              {extConnected && <span className="rail-dot-ok" aria-hidden="true" />}
+              <span
+                className={extConnected ? "rail-dot-ok" : "rail-dot-warn"}
+                aria-hidden="true"
+              />
             </button>
             {isTauri() && (
               <button
@@ -1428,13 +1505,42 @@ export default function App() {
                       <div className="update-card">
                         <div className="update-badge">Update available · {latestRelease.tag}</div>
                         <div className="update-name">{latestRelease.name}</div>
-                        <button
-                          type="button"
-                          className="primary update-cta"
-                          onClick={() => openExternalUrl(latestRelease.url)}
-                        >
-                          Download {latestRelease.tag}
-                        </button>
+                        {updatingState ? (
+                          <div className="update-progress-wrap">
+                            <div className="update-progress-label">
+                              <span>{updatingState.stage}</span>
+                              <span>{updatingState.percent}%</span>
+                            </div>
+                            <div className="progress update-progress-track">
+                              <div
+                                className="bar bar-active"
+                                style={{ width: `${updatingState.percent}%` }}
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="update-actions">
+                            <button
+                              type="button"
+                              className="primary update-cta"
+                              onClick={() => void installUpdateNow(latestRelease)}
+                            >
+                              {isTauri() && latestRelease.setupUrl
+                                ? `Install ${latestRelease.tag}`
+                                : `Download ${latestRelease.tag}`}
+                            </button>
+                            <button
+                              type="button"
+                              className="notif-refresh"
+                              onClick={() => openExternalUrl(latestRelease.url)}
+                            >
+                              Release page
+                            </button>
+                          </div>
+                        )}
+                        {updateError && (
+                          <div className="update-err">{updateError}</div>
+                        )}
                       </div>
                     )}
 
@@ -1597,6 +1703,38 @@ export default function App() {
 
           {/* Downloads Glass List */}
           <main className="list-wrap">
+            {isTauri() &&
+              !extConnected &&
+              !extEverConnected &&
+              !extHintDismissed && (
+                <div className="ext-banner">
+                  <div className="ext-banner-left">
+                    <span className="ext-banner-dot" aria-hidden="true" />
+                    <span>
+                      Connect <strong>Chrome / Edge</strong> to catch downloads
+                      and web videos automatically.
+                    </span>
+                  </div>
+                  <div className="ext-banner-actions">
+                    <button
+                      type="button"
+                      className="primary ext-banner-cta"
+                      onClick={openExtModal}
+                    >
+                      Set up
+                    </button>
+                    <button
+                      type="button"
+                      className="ext-banner-close"
+                      title="Dismiss"
+                      aria-label="Dismiss browser extension hint"
+                      onClick={dismissExtHint}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )}
             {rpcError && !demo && <div className="banner error">{rpcError}</div>}
 
             <div className="list">

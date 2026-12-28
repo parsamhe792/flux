@@ -686,6 +686,216 @@ fn open_extension_folder(app: tauri::AppHandle) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn compute_file_sha256(path: &PathBuf) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-FileHash -LiteralPath $env:FLUX_HASH_FILE -Algorithm SHA256).Hash",
+        ])
+        .env("FLUX_HASH_FILE", path.as_os_str())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let hex = String::from_utf8_lossy(&output.stdout).trim().to_ascii_lowercase();
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hex)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn compute_file_sha256(_path: &PathBuf) -> Option<String> {
+    None
+}
+
+/// Download a verified `Flux-Setup.exe` from the official GitHub Release using
+/// Flux's own aria2 engine (so it respects VPN / Windows System Proxy and runs
+/// in 8 streams), optionally verify its SHA256, then launch the installer and
+/// cleanly exit Flux. Never interrupts active user downloads.
+#[tauri::command]
+async fn download_and_install_update(
+    url: String,
+    expected_sha256: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    const ALLOWED_PREFIX: &str = "https://github.com/parsamhe792/flux/releases/download/";
+    let trimmed = url.trim().to_string();
+    if !trimmed.starts_with(ALLOWED_PREFIX) || !trimmed.ends_with(".exe") {
+        return Err("Update URL is not from the official Flux release.".into());
+    }
+    if has_active_downloads_now(&app) {
+        return Err(
+            "Please pause or finish active downloads before installing an update.".into(),
+        );
+    }
+
+    let (port, secret) = {
+        let Some(aria) = app.try_state::<Aria2State>() else {
+            return Err("Download engine is not available.".into());
+        };
+        if aria.error.is_some() {
+            return Err("Download engine is not running.".into());
+        }
+        (aria.port, aria.secret.clone())
+    };
+
+    let app_clone = app.clone();
+    let installer_path = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let update_dir = std::env::temp_dir().join("flux-update");
+        std::fs::create_dir_all(&update_dir).map_err(|e| e.to_string())?;
+        let dest = update_dir.join("Flux-Setup.exe");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(update_dir.join("Flux-Setup.exe.aria2"));
+
+        let emit_progress = |pct: u32, stage: &str| {
+            if let Some(w) = app_clone.get_webview_window("main") {
+                let _ = w.emit(
+                    "flux://update-progress",
+                    serde_json::json!({ "percent": pct, "stage": stage }),
+                );
+            }
+        };
+
+        emit_progress(0, "Downloading update…");
+
+        let opts = serde_json::json!({
+            "dir": update_dir.to_string_lossy(),
+            "out": "Flux-Setup.exe",
+            "allow-overwrite": "true",
+            "auto-file-renaming": "false",
+            "split": "8",
+            "max-connection-per-server": "8",
+            "min-split-size": "1M",
+            "pause": "false"
+        });
+        let Some(gid_val) = aria2_rpc(
+            port,
+            &secret,
+            "aria2.addUri",
+            serde_json::json!([[trimmed], opts]),
+        ) else {
+            return Err("Could not start update download.".into());
+        };
+        let gid = gid_val
+            .as_str()
+            .ok_or_else(|| "Invalid download GID.".to_string())?
+            .to_string();
+
+        // Poll aria2 until the installer finishes (timeout 5 min).
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            if Instant::now() >= deadline {
+                let _ = aria2_rpc(port, &secret, "aria2.remove", serde_json::json!([&gid]));
+                let _ = aria2_rpc(
+                    port,
+                    &secret,
+                    "aria2.removeDownloadResult",
+                    serde_json::json!([&gid]),
+                );
+                return Err("Update download timed out.".into());
+            }
+            std::thread::sleep(Duration::from_millis(350));
+            let Some(st) = aria2_rpc(
+                port,
+                &secret,
+                "aria2.tellStatus",
+                serde_json::json!([
+                    &gid,
+                    ["status", "completedLength", "totalLength", "errorMessage"]
+                ]),
+            ) else {
+                continue;
+            };
+            let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            let completed: u64 = st
+                .get("completedLength")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let total: u64 = st
+                .get("totalLength")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if total > 0 {
+                let pct = ((completed.saturating_mul(100)) / total).min(100) as u32;
+                emit_progress(pct, "Downloading update…");
+            }
+            if status == "complete" {
+                let _ = aria2_rpc(
+                    port,
+                    &secret,
+                    "aria2.removeDownloadResult",
+                    serde_json::json!([&gid]),
+                );
+                break;
+            }
+            if status == "error" || status == "removed" {
+                let msg = st
+                    .get("errorMessage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Update download failed.");
+                let _ = aria2_rpc(
+                    port,
+                    &secret,
+                    "aria2.removeDownloadResult",
+                    serde_json::json!([&gid]),
+                );
+                return Err(msg.to_string());
+            }
+        }
+
+        // Basic sanity check: valid Windows PE executable > 500 KB.
+        let meta = std::fs::metadata(&dest)
+            .map_err(|_| "Downloaded installer is missing.".to_string())?;
+        if meta.len() < 512 * 1024 {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Downloaded update file is incomplete.".into());
+        }
+        let mut magic = [0u8; 2];
+        if let Ok(mut f) = std::fs::File::open(&dest) {
+            let _ = f.read_exact(&mut magic);
+        }
+        if &magic != b"MZ" {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Downloaded file is not a valid Windows installer.".into());
+        }
+
+        if let Some(expected) = expected_sha256
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64)
+        {
+            emit_progress(100, "Verifying integrity…");
+            let actual = compute_file_sha256(&dest)
+                .ok_or_else(|| "Could not verify installer SHA256 checksum.".to_string())?;
+            if actual != expected {
+                let _ = std::fs::remove_file(&dest);
+                return Err("Update checksum mismatch — aborted for safety.".into());
+            }
+        }
+
+        emit_progress(100, "Launching installer…");
+        Ok(dest)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Launch the verified NSIS installer and cleanly quit Flux so files can be updated.
+    open_file(installer_path.to_string_lossy().into_owned())?;
+    quit_completely(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
     let target = PathBuf::from(path.trim());
@@ -2011,6 +2221,7 @@ pub fn run() {
             open_folder,
             get_extension_status,
             open_extension_folder,
+            download_and_install_update,
             get_launch_at_startup,
             set_launch_at_startup,
             set_downloads_active,

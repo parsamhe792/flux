@@ -85,6 +85,9 @@ jobs:
           $setup = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "NSIS installer not found" }
           Copy-Item $setup.FullName release-artifacts/Flux-Setup.exe
+          $sha = (Get-FileHash -Path release-artifacts/Flux-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path release-artifacts/Flux-Setup.exe.sha256 -Value "$sha  Flux-Setup.exe"
+          "SETUP_SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -97,4 +100,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Downloads
+            - **Flux-Setup.exe** — Windows installer (recommended; includes the browser extension & 1-click future updates)
+            - **Flux-Portable.zip** — No-install portable folder
+            - **Flux-Extension.zip** — Standalone Chrome / Edge / Brave extension
+
+            Flux-Setup.exe SHA256: `${{ env.SETUP_SHA256 }}`
           files: release-artifacts/*

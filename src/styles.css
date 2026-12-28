@@ -406,6 +406,16 @@ kbd {
   background: var(--sage);
   box-shadow: 0 0 8px rgba(111, 211, 138, 0.85);
 }
+.rail-dot-warn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 8px rgba(232, 107, 100, 0.85);
+}
 
 /* --- Main Stage --- */
 .stage {
@@ -598,11 +608,33 @@ kbd {
   font-size: 13px;
   font-weight: 600;
 }
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
 .update-cta {
-  align-self: flex-start;
   padding: 6px 14px;
   font-size: 12px;
-  margin-top: 2px;
+}
+.update-progress-wrap {
+  margin-top: 4px;
+}
+.update-progress-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+.update-progress-track {
+  margin-top: 6px;
+}
+.update-err {
+  font-size: 11.5px;
+  color: #ffb2ad;
+  margin-top: 4px;
 }
 .release-list {
   display: flex;
@@ -919,6 +951,81 @@ kbd {
   display: flex;
   flex-direction: column;
 }
+/* Dismissible first-run browser extension onboarding pill */
+.ext-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px 9px 14px;
+  margin-bottom: 10px;
+  border-radius: 15px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.09) 0%,
+    rgba(255, 255, 255, 0.04) 100%
+  );
+  backdrop-filter: blur(22px) saturate(1.3);
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  border: 1px solid var(--border);
+  box-shadow: var(--specular);
+  font-size: 12.5px;
+  color: var(--text-soft);
+  flex-shrink: 0;
+}
+.ext-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.ext-banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 8px rgba(232, 107, 100, 0.75);
+  flex-shrink: 0;
+}
+.ext-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ext-banner-cta {
+  padding: 5px 13px;
+  font-size: 12px;
+}
+.ext-banner-close {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+.ext-banner-close:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+}
+.mood-light .ext-banner {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(242, 248, 255, 0.48) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.85);
+}
+.mood-light .update-err {
+  color: #b91c1c;
+}
+
 .banner.error {
   border-radius: 14px;
   padding: 9px 14px;
